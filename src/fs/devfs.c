@@ -1,0 +1,236 @@
+#include "devfs.h"
+#include "../output/serial.h"
+#include "../responses.h"
+
+#define MAX_DEVICES 32
+#define NAME_LEN 32
+
+struct dev_node {
+    struct vnode vn;
+    char name[NAME_LEN];
+    const struct device_ops *ops;
+    void *ctx;
+};
+
+static struct dev_node nodes[MAX_DEVICES];
+static size_t node_count;
+static struct vnode root;
+static struct filesystem *mounted;
+
+static const struct vnode_ops devfs_vnode_ops;
+
+static struct dev_node *find(const char *name) {
+    for (size_t i = 0; i < node_count; i++)
+        if (!strcmp(nodes[i].name, name))
+            return &nodes[i];
+
+    return NULL;
+}
+
+int devfs_register(const char *name, const struct device_ops *ops, void *ctx, size_t size) {
+    size_t len = strlen(name);
+
+    if (!len || len >= NAME_LEN || node_count == MAX_DEVICES || find(name))
+        return -1;
+
+    struct dev_node *n = &nodes[node_count];
+
+    memcpy(n->name, name, len + 1);
+
+    n->ops = ops;
+    n->ctx = ctx;
+    n->vn.type = V_DEV;
+    n->vn.ops = &devfs_vnode_ops;
+    n->vn.fs = mounted;
+    n->vn.private = n;
+    n->vn.size = size;
+    node_count++;
+
+    return 0;
+}
+
+static int devfs_lookup(struct vnode *dir, const char *name, struct vnode **out) {
+    if (dir->type != V_DIR)
+        return -1;
+
+    struct vnode *vn = &root;
+
+    if (strcmp(name, ".") && strcmp(name, "..")) {
+        struct dev_node *n = find(name);
+
+        if (!n)
+            return -1;
+
+        vn = &n->vn;
+    }
+
+    vnode_ref(vn);
+
+    *out = vn;
+
+    return 0;
+}
+
+static int devfs_readdir(struct vnode *dir, uint64_t *cookie, struct dirent *out) {
+    if (dir->type != V_DIR)
+        return -1;
+
+    if (*cookie >= node_count)
+        return 0;
+
+    struct dev_node *n = &nodes[*cookie];
+
+    out->ino = *cookie + 1;
+    out->type = V_DEV;
+
+    memcpy(out->name, n->name, NAME_LEN);
+
+    (*cookie)++;
+
+    return 1;
+}
+
+static ssize_t devfs_read(struct vnode *vn, void *buf, size_t len, uint64_t off) {
+    if (vn->type != V_DEV)
+        return -1;
+
+    struct dev_node *n = vn->private;
+
+    return n->ops->read ? n->ops->read(n->ctx, buf, len, off) : -1;
+}
+
+static ssize_t devfs_write(struct vnode *vn, const void *buf, size_t len, uint64_t off) {
+    if (vn->type != V_DEV)
+        return -1;
+
+    struct dev_node *n = vn->private;
+
+    return n->ops->write ? n->ops->write(n->ctx, buf, len, off) : -1;
+}
+
+static const struct vnode_ops devfs_vnode_ops = {
+    .lookup = devfs_lookup,
+    .readdir = devfs_readdir,
+    .read = devfs_read,
+    .write = devfs_write,
+};
+
+static int devfs_get_root(struct filesystem *fs, struct vnode **out) {
+    (void)fs;
+
+    vnode_ref(&root);
+
+    *out = &root;
+
+    return 0;
+}
+
+static const struct fs_ops devfs_fs_ops = {
+    .get_root = devfs_get_root,
+};
+
+static int devfs_mount(struct filesystem *fs, const void *arg) {
+    (void)arg;
+
+    if (mounted)
+        return -1;
+
+    mounted = fs;
+    fs->ops = &devfs_fs_ops;
+
+    root.type = V_DIR;
+    root.ops = &devfs_vnode_ops;
+    root.fs = fs;
+
+    for (size_t i = 0; i < node_count; i++)
+        nodes[i].vn.fs = fs;
+
+    return 0;
+}
+
+const struct fs_type devfs_type = { .name = "devfs", .mount = devfs_mount };
+
+static ssize_t null_read(void *ctx, void *buf, size_t len, uint64_t off) {
+    (void)ctx; (void)buf; (void)len; (void)off;
+
+    return 0;
+}
+
+static ssize_t null_write(void *ctx, const void *buf, size_t len, uint64_t off) {
+    (void)ctx; (void)buf; (void)off;
+
+    return len;
+}
+
+static ssize_t zero_read(void *ctx, void *buf, size_t len, uint64_t off) {
+    (void)ctx; (void)off;
+
+    memset(buf, 0, len);
+
+    return len;
+}
+
+static ssize_t ser_write(void *ctx, const void *buf, size_t len, uint64_t off) {
+    (void)ctx; (void)off;
+    const char *p = buf;
+    char chunk[65];
+
+    for (size_t done = 0; done < len;) {
+        size_t n = len - done < 64 ? len - done : 64;
+
+        memcpy(chunk, p + done, n);
+
+        chunk[n] = '\0';
+
+        serial_write(chunk);
+
+        done += n;
+    }
+
+    return len;
+}
+
+static ssize_t fb_read(void *ctx, void *buf, size_t len, uint64_t off) {
+    (void)ctx;
+    struct limine_framebuffer *fb = responses.fb->framebuffers[0];
+    uint64_t size = fb->pitch * fb->height;
+
+    if (off >= size)
+        return 0;
+    if (len > size - off)
+        len = size - off;
+
+    memcpy(buf, (uint8_t *)fb->address + off, len);
+
+    return len;
+}
+
+static ssize_t fb_write(void *ctx, const void *buf, size_t len, uint64_t off) {
+    (void)ctx;
+    struct limine_framebuffer *fb = responses.fb->framebuffers[0];
+    uint64_t size = fb->pitch * fb->height;
+
+    if (off >= size)
+        return 0;
+    if (len > size - off)
+        len = size - off;
+
+    memcpy((uint8_t *)fb->address + off, buf, len);
+
+    return len;
+}
+
+static const struct device_ops null_ops = { .read = null_read, .write = null_write };
+static const struct device_ops zero_ops = { .read = zero_read, .write = null_write };
+static const struct device_ops serial_ops = { .write = ser_write };
+static const struct device_ops fb_ops = { .read = fb_read, .write = fb_write };
+
+
+void devfs_init() {
+    struct limine_framebuffer *fb = responses.fb->framebuffers[0];
+
+    devfs_register("null", &null_ops, NULL, 0);
+    devfs_register("zero", &zero_ops, NULL, 0);
+    devfs_register("console", &serial_ops, NULL, 0);
+    devfs_register("fb0", &fb_ops, NULL, fb->pitch * fb->height);
+}

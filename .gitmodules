@@ -1,0 +1,9 @@
+[submodule "third_party/mlibc"]
+	path = third_party/mlibc
+	url = https://github.com/FunnyGuy9796/mlibc.git
+[submodule "limine"]
+	path = limine
+	url = https://github.com/Limine-Bootloader/Limine
+[submodule "third_party/limine"]
+	path = third_party/limine
+	url = https://github.com/Limine-Bootloader/Limine.git

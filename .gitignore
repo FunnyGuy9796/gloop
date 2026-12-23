@@ -1,0 +1,12 @@
+/toolchain/
+/sysroot/
+/build/
+/bin/
+/iso_root/
+/gloop.iso
+/initrd/bin/init
+/initrd/bin/test
+/third_party/gcc*/
+/third_party/binutils*/
+/build-binutils/
+/build-gcc/

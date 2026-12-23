@@ -1,0 +1,93 @@
+#ifndef THREADS_H
+#define THREADS_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "kstack.h"
+#include "../fs/file.h"
+
+#define TIMESLICE_TICKS 10
+#define MAX_FDS 32
+#define MAX_ARGS 32
+#define WNOHANG 1
+#define MAX_THREADS 64
+#define MMAP_BASE 0x100000000000ULL
+
+enum thread_state {
+    THREAD_READY,
+    THREAD_RUNNING,
+    THREAD_BLOCKED,
+    THREAD_DEAD
+};
+
+enum proc_state {
+    PROC_ALIVE,
+    PROC_DYING,
+    PROC_ZOMBIE
+};
+
+struct process {
+    uint64_t pml4_phys;
+    uint64_t pid;
+    uint64_t user_rip;
+    uint64_t user_rsp;
+    uint64_t mmap_next;
+    struct file *fds[MAX_FDS];
+    spinlock_t fds_lock;
+    enum proc_state state;
+    int exit_status;
+    int *err;
+    uint32_t nthreads;
+    struct thread *threads;
+    struct process *parent;
+    struct process *children;
+    struct process *sibling;
+};
+
+typedef struct thread {
+    uint64_t rsp;
+    struct kstack stack;
+    enum thread_state state;
+    struct process *owner;
+    uint64_t tid;
+    char name[16];
+    uint8_t fpu_raw[512 + 15];
+    struct thread *prev, *next;
+    uint32_t timeslice;
+    uint64_t wake_tick;
+    struct thread *proc_next;
+    bool waiting_child;
+    uint64_t user_rip, user_rsp, user_arg, user_fs;
+    bool on_runq;
+} thread_t;
+
+struct runq {
+    struct thread *head, *tail;
+};
+
+extern struct thread *curr_thread;
+extern struct thread *idle_thread;
+extern struct runq sleepq;
+extern volatile uint64_t ticks;
+extern struct process kernel_proc;
+extern uint64_t init_pid;
+extern struct process *init_proc;
+
+void scheduler_init(const struct kstack *boot_stack);
+void thread_exit();
+void thread_reap();
+struct thread *thread_create(void (*entry)(void *), void *arg, const char *name, struct process *owner);
+int64_t thread_create_user(struct process *owner, uint64_t rip, uint64_t rsp, uint64_t arg, uint64_t fs);
+int thread_map_user_frame(struct process *proc, uint64_t virt, const void *src, size_t n, uint64_t flags);
+void thread_sleep(uint64_t ms);
+void runq_push(struct thread *t);
+void runq_remove(struct thread *t);
+void schedule();
+bool runq_check();
+void sleepq_push(struct thread *t);
+void sleepq_remove(struct thread *t);
+struct process *proc_create(const void *image, size_t size, const char *name, char *const argv[], char *const envp[], int *err);
+void proc_kill(struct process *proc, int status);
+int64_t proc_wait(int64_t pid, int *ustatus, int options);
+
+#endif
