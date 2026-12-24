@@ -6,6 +6,8 @@
 /gloop.iso
 /initrd/bin/init
 /initrd/bin/test
+/initrd/bin/doomgeneric
+/initrd/bin/doomgeneric.map
 /third_party/gcc*/
 /third_party/binutils*/
 /build-binutils/
