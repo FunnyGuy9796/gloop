@@ -9,12 +9,13 @@
 
 static volatile uint32_t *lapic = NULL;
 static uint32_t ticks_per_ms;
+static volatile uint32_t *ioapic = NULL;
 
-static inline void lapic_write(uint32_t reg, uint32_t v) {
+void lapic_write(uint32_t reg, uint32_t v) {
     lapic[reg / 4] = v;
 }
 
-static inline uint32_t lapic_read(uint32_t reg) {
+uint32_t lapic_read(uint32_t reg) {
     return lapic[reg / 4];
 }
 
@@ -30,6 +31,9 @@ int lapic_init() {
     paging_map_page(kernel_pml4, virt, phys, PTE_WRITE | PTE_NX | PTE_PCD | PTE_PWT);
 
     lapic = (volatile uint32_t *)virt;
+    base |= (1ULL << 11);
+
+    wrmsr(MSR_APIC_BASE, base);
 
     lapic_write(LAPIC_TPR, 0);
     lapic_write(LAPIC_LINT0, 1 << 16);
@@ -40,10 +44,6 @@ int lapic_init() {
     lapic_write(LAPIC_LVT_THERMAL, 1 << 16);
     lapic_write(LAPIC_LVT_PERFMON, 1 << 16);
     lapic_write(LAPIC_LVT_ERROR, 1 << 16);
-
-    base |= (1ULL << 11);
-
-    wrmsr(MSR_APIC_BASE, base);
 
     return 0;
 }
@@ -77,4 +77,22 @@ void lapic_timer_start(uint8_t vector, uint32_t hz) {
     lapic_write(LAPIC_TIMER_DIV, 0x3);
     lapic_write(LAPIC_LVT_TIMER, (1 << 17) | vector);
     lapic_write(LAPIC_TIMER_INIT, ticks_per_ms * 1000 / hz);
+}
+
+void ioapic_init(uint64_t phys) {
+    uint64_t virt = phys + responses.hhdm->offset;
+
+    paging_map_page(kernel_pml4, virt, phys, PTE_WRITE | PTE_NX | PTE_PCD | PTE_PWT);
+
+    ioapic = (volatile uint32_t *)virt;
+}
+
+static void ioapic_write(uint8_t reg, uint32_t val) {
+    ioapic[0] = reg;
+    ioapic[4] = val;
+}
+
+void ioapic_route(uint32_t pin, uint8_t vector, uint8_t apic_id) {
+    ioapic_write(0x11 + 2 * pin, (uint32_t)apic_id << 24);
+    ioapic_write(0x10 + 2 * pin, vector);
 }

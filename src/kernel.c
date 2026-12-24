@@ -20,6 +20,7 @@
 #include "fs/tarfs.h"
 #include "fs/devfs.h"
 #include "time.h"
+#include "devices/kbd.h"
 
 struct limine_responses responses;
 static struct kstack boot_stack;
@@ -167,6 +168,25 @@ static void kmain() {
     lapic_timer_start(0x20, TIMER_HZ);
     time_init();
 
+    ioapic_init(IOAPIC_DEFAULT_PHYS);
+
+    uint8_t apic_id = lapic_read(0x20) >> 24;
+    uint8_t bsp_apic_id = lapic_read(LAPIC_ID) >> 24;
+
+    ioapic_route(1, 0x21, apic_id);
+
+    if (!kbd_init())
+        panic("failed to initialize PS/2 keyboard");
+    
+    ioapic_route(1, 0x21, bsp_apic_id);
+    kbd_flush();
+    kbd_cmd(0x20);
+
+    int cfg = kbd_read_data();
+
+    kbd_cmd(0x60);
+    kbd_data(cfg | 0x01);
+    irq_register(0x21, kbd_isr);
     syscall_init();
     vfs_init();
     devfs_init();

@@ -9,6 +9,7 @@
 #define O_RDWR 2
 #define O_ACCMODE 3
 #define O_APPEND 0x400
+#define O_NONBLOCK 0x800
 
 #define SEEK_SET 0
 #define SEEK_CUR 1

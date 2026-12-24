@@ -1,11 +1,16 @@
 #include "devfs.h"
 #include "../output/serial.h"
+#include "../devices/kbd.h"
 #include "../responses.h"
 #include "../errno.h"
+#include "file.h"
 #include "../../third_party/mlibc/sysdeps/gloop/include/sys/fbinfo.h"
 
 #define MAX_DEVICES 32
 #define NAME_LEN 32
+
+static bool kbd_is_open;
+static bool kbd_nonblock;
 
 struct dev_node {
     struct vnode vn;
@@ -119,12 +124,32 @@ static int devfs_mmap(struct vnode *vn, uint64_t off, uint64_t *phys) {
     return n->ops->mmap ? n->ops->mmap(n->ctx, off, phys) : -ENODEV;
 }
 
+static int devfs_open(struct vnode *vn, int flags) {
+    if (vn->type != V_DEV)
+        return 0;
+
+    struct dev_node *n = vn->private;
+
+    return n->ops->open ? n->ops->open(n->ctx, flags) : 0;
+}
+
+static int devfs_close(struct vnode *vn) {
+    if (vn->type != V_DEV)
+        return 0;
+
+    struct dev_node *n = vn->private;
+
+    return n->ops->close ? n->ops->close(n->ctx) : 0;
+}
+
 static const struct vnode_ops devfs_vnode_ops = {
     .lookup = devfs_lookup,
     .readdir = devfs_readdir,
     .read = devfs_read,
     .write = devfs_write,
-    .mmap = devfs_mmap
+    .mmap = devfs_mmap,
+    .open = devfs_open,
+    .close = devfs_close
 };
 
 static int devfs_get_root(struct filesystem *fs, struct vnode **out) {
@@ -245,8 +270,8 @@ static int fb_mmap(void *ctx, uint64_t off, uint64_t *phys) {
 
 static ssize_t fbinfo_read(void *ctx, void *buf, size_t len, uint64_t off) {
     (void)ctx;
-    struct limine_framebuffer *fb = responses.fb->framebuffers[0];
 
+    struct limine_framebuffer *fb = responses.fb->framebuffers[0];
     struct fb_info info = {
         .width = fb->width,
         .height = fb->height,
@@ -268,11 +293,66 @@ static ssize_t fbinfo_read(void *ctx, void *buf, size_t len, uint64_t off) {
     return len;
 }
 
+static int kbd_open(void *ctx, int flags) {
+    (void)ctx;
+
+    uint64_t irq = irq_save();
+
+    if (kbd_is_open) {
+        irq_restore(irq);
+        return -EBUSY;
+    }
+
+    kbd_is_open = true;
+    kbd_nonblock = flags & O_NONBLOCK;
+
+    uint8_t sc;
+
+    while (kbd_buffer_pop(&sc));
+
+    irq_restore(irq);
+
+    return 0;
+}
+
+static int kbd_close(void *ctx) {
+    (void)ctx;
+
+    kbd_is_open = false;
+
+    return 0;
+}
+
+static ssize_t kbd_buf_read(void *ctx, void *buf, size_t len, uint64_t off) {
+    (void)ctx;
+    (void)off;
+
+    if (len == 0)
+        return 0;
+
+    uint8_t *out = buf;
+    size_t n = 0;
+    uint8_t sc;
+
+    if (!kbd_nonblock) {
+        int rc = kbd_wait();
+
+        if (rc)
+            return rc;
+    }
+
+    while (n < len && kbd_buffer_pop(&sc))
+        out[n++] = sc;
+    
+    return n ? (ssize_t)n : -EAGAIN;
+}
+
 static const struct device_ops null_ops = { .read = null_read, .write = null_write };
 static const struct device_ops zero_ops = { .read = zero_read, .write = null_write };
 static const struct device_ops serial_ops = { .write = ser_write };
 static const struct device_ops fb_ops = { .read = fb_read, .write = fb_write, .mmap = fb_mmap };
 static const struct device_ops fbinfo_ops = { .read = fbinfo_read };
+static const struct device_ops kbd_ops = { .open = kbd_open, .close = kbd_close, .read = kbd_buf_read };
 
 void devfs_init() {
     struct limine_framebuffer *fb = responses.fb->framebuffers[0];
@@ -282,4 +362,5 @@ void devfs_init() {
     devfs_register("console", &serial_ops, NULL, 0);
     devfs_register("fb0", &fb_ops, NULL, fb->pitch * fb->height);
     devfs_register("fbinfo", &fbinfo_ops, NULL, sizeof(struct fb_info));
+    devfs_register("kbd", &kbd_ops, NULL, 0);
 }

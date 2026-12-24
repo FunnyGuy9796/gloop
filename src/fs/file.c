@@ -6,7 +6,7 @@
 int file_open(const char *path, uint32_t flags, struct file **out) {
     uint32_t mode = flags & O_ACCMODE;
 
-    if (mode == O_ACCMODE || (flags & ~(O_ACCMODE | O_APPEND)))
+    if (mode == O_ACCMODE || (flags & ~(O_ACCMODE | O_APPEND | O_NONBLOCK)))
         return -EINVAL;
 
     struct vnode *vn;
@@ -28,8 +28,8 @@ int file_open(const char *path, uint32_t flags, struct file **out) {
     if (!err && !(f = kmalloc(sizeof(*f))))
         err = -ENOMEM;
 
-    if (!err && vn->ops->open && vn->ops->open(vn, flags))
-        err = -EIO;
+    if (!err && vn->ops->open)
+        err = vn->ops->open(vn, flags);
 
     if (err) {
         if (f)

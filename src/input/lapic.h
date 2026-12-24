@@ -20,6 +20,8 @@
 
 #define TIMER_HZ 1000
 
+#define IOAPIC_DEFAULT_PHYS 0xfec00000
+
 static inline uint64_t rdmsr(uint32_t msr) {
     uint32_t lo, hi;
 
@@ -35,9 +37,13 @@ static inline void wrmsr(uint32_t msr, uint64_t value) {
     __asm__ volatile ("wrmsr" : : "a"(lo), "d"(hi), "c"(msr) : "memory");
 }
 
+void lapic_write(uint32_t reg, uint32_t v);
+uint32_t lapic_read(uint32_t reg);
 int lapic_init();
 void lapic_eoi();
 void lapic_timer_calibrate();
 void lapic_timer_start(uint8_t vector, uint32_t hz);
+void ioapic_init(uint64_t phys);
+void ioapic_route(uint32_t pin, uint8_t vector, uint8_t apic_id);
 
 #endif

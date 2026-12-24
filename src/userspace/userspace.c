@@ -61,13 +61,13 @@ int copy_to_user(void *udst, const void *src, uint64_t len) {
 static long copy_string_from_user(char *dst, const char *usrc, size_t max) {
     for (size_t i = 0; i < max; i++) {
         if (copy_from_user(&dst[i], usrc + i, 1) == -1)
-            return -1;
+            return -EFAULT;
 
         if (dst[i] == '\0')
             return (long)(i + 1);
     }
 
-    return -1;
+    return -E2BIG;
 }
 
 static int copy_string_array(char *const *uarr, char **out, char *strings, size_t *used) {
@@ -295,6 +295,12 @@ static int64_t sys_spawn(const char *upath, char *const *uargv, char *const *uen
     size_t size, used = 0;
     struct spawn_args *args = kmalloc(sizeof(*args));
 
+    if (!args) {
+        ret = -ENOMEM;
+
+        goto out;
+    }
+
     long n = copy_string_from_user(args->path, upath, sizeof(args->path));
 
     if (n < 0) {
@@ -351,9 +357,10 @@ static int64_t sys_set_fs_base(uint64_t addr) {
 
 static int64_t sys_open(const char *upath, uint32_t flags) {
     char path[256];
+    long n = copy_string_from_user(path, upath, sizeof(path));
 
-    if (copy_string_from_user(path, upath, sizeof(path)) < 0)
-        return -EFAULT;
+    if (n < 0)
+        return n == -E2BIG ? -ENAMETOOLONG : n;
 
     struct file *f;
     int err = file_open(path, flags, &f);
@@ -494,9 +501,10 @@ static int stat_vnode(struct vnode *vn, struct kstat *ust) {
 static int64_t sys_stat(const char *upath, struct kstat *ust) {
     char path[256];
     struct vnode *vn;
+    long n = copy_string_from_user(path, upath, sizeof(path));
 
-    if (copy_string_from_user(path, upath, sizeof(path)) < 0)
-        return -EFAULT;
+    if (n < 0)
+        return n == -E2BIG ? -ENAMETOOLONG : n;
 
     if (vfs_lookup(path, &vn))
         return -ENOENT;

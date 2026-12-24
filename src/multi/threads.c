@@ -711,6 +711,7 @@ void proc_kill(struct process *proc, int status) {
             }
 
             case THREAD_BLOCKED: {
+                kbd_cancel_wait(t);
                 sleepq_remove(t);
 
                 break;
