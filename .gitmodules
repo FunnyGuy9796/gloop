@@ -8,3 +8,6 @@
 	path = third_party/limine
 	url = https://github.com/Limine-Bootloader/Limine.git
 	branch = v11.x-binary
+[submodule "userspace/doomgeneric"]
+	path = userspace/doomgeneric
+	url = https://github.com/FunnyGuy9796/doomgeneric.git
