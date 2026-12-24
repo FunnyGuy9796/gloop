@@ -1,4 +1,5 @@
 #include "ist.h"
+#include "gdt.h"
 #include "../output/serial.h"
 #include "../multi/kstack.h"
 #include "../input/idt.h"

@@ -11,6 +11,8 @@
 #define PTE_PCD (1ULL << 4)
 #define PTE_ADDR 0x000ffffffffff000ULL
 #define PTE_HUGE (1ULL << 7)
+#define PTE_PAT (1ULL << 7)
+#define PTE_DEVICE (1ULL << 9)
 #define SIZE_4K 0x1000ULL
 #define SIZE_2M 0x200000ULL
 #define SIZE_1G 0x40000000ULL

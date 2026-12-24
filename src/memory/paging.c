@@ -158,7 +158,11 @@ void paging_init() {
             }
 
             case LIMINE_MEMMAP_FRAMEBUFFER: {
-                paging_map_hhdm_range(kernel_pml4, curr->base, curr->length, PTE_WRITE | PTE_NX /* | WC bits */);
+                uint64_t start = curr->base & ~(SIZE_4K - 1);
+                uint64_t end = curr->base + curr->length;
+
+                for (uint64_t p = start; p < end; p += SIZE_4K)
+                    map_4k(kernel_pml4, p + responses.hhdm->offset, p, PTE_WRITE | PTE_NX | PTE_PAT | PTE_PWT);
 
                 break;
             }
@@ -248,13 +252,13 @@ uint64_t paging_unmap_page(uint64_t *pml4, uint64_t virt) {
     if (!pte)
         return 0;
     
-    uint64_t phys = *pte & PTE_ADDR;
+    uint64_t entry = *pte;
 
     *pte = 0;
 
     __asm__ volatile ("invlpg (%0)" :: "r"(virt) : "memory");
 
-    return phys;
+    return (entry & PTE_DEVICE) ? 0 : entry & PTE_ADDR;
 }
 
 void paging_map_hhdm_range(uint64_t *pml4, uint64_t base, uint64_t length, uint64_t flags) {
@@ -304,9 +308,10 @@ static void free_level(uint64_t table_phys, int level) {
         
         if (level > 1)
             free_level(phys, level - 1);
-        else
+        else if (!(t[i] & PTE_DEVICE))
             pmm_free(phys);
     }
+
     pmm_free(table_phys);
 }
 

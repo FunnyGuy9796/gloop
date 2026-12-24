@@ -1,4 +1,3 @@
-#include <stdint.h>
 #include "gdt.h"
 #include "ist.h"
 #include "../multi/kstack.h"

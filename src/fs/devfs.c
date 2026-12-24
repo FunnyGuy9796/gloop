@@ -2,6 +2,7 @@
 #include "../output/serial.h"
 #include "../responses.h"
 #include "../errno.h"
+#include "../../third_party/mlibc/sysdeps/gloop/include/sys/fbinfo.h"
 
 #define MAX_DEVICES 32
 #define NAME_LEN 32
@@ -109,11 +110,21 @@ static ssize_t devfs_write(struct vnode *vn, const void *buf, size_t len, uint64
     return n->ops->write ? n->ops->write(n->ctx, buf, len, off) : -1;
 }
 
+static int devfs_mmap(struct vnode *vn, uint64_t off, uint64_t *phys) {
+    if (vn->type != V_DEV)
+        return -ENODEV;
+
+    struct dev_node *n = vn->private;
+
+    return n->ops->mmap ? n->ops->mmap(n->ctx, off, phys) : -ENODEV;
+}
+
 static const struct vnode_ops devfs_vnode_ops = {
     .lookup = devfs_lookup,
     .readdir = devfs_readdir,
     .read = devfs_read,
     .write = devfs_write,
+    .mmap = devfs_mmap
 };
 
 static int devfs_get_root(struct filesystem *fs, struct vnode **out) {
@@ -223,11 +234,45 @@ static ssize_t fb_write(void *ctx, const void *buf, size_t len, uint64_t off) {
     return len;
 }
 
+static int fb_mmap(void *ctx, uint64_t off, uint64_t *phys) {
+    (void)ctx;
+    struct limine_framebuffer *fb = responses.fb->framebuffers[0];
+
+    *phys = (uint64_t)fb->address - responses.hhdm->offset + off;
+
+    return 0;
+}
+
+static ssize_t fbinfo_read(void *ctx, void *buf, size_t len, uint64_t off) {
+    (void)ctx;
+    struct limine_framebuffer *fb = responses.fb->framebuffers[0];
+
+    struct fb_info info = {
+        .width = fb->width,
+        .height = fb->height,
+        .pitch = fb->pitch,
+        .bpp = fb->bpp,
+        .red_shift = fb->red_mask_shift,
+        .green_shift = fb->green_mask_shift,
+        .blue_shift = fb->blue_mask_shift,
+    };
+
+    if (off >= sizeof(info))
+        return 0;
+
+    if (len > sizeof(info) - off)
+        len = sizeof(info) - off;
+
+    memcpy(buf, (const uint8_t *)&info + off, len);
+
+    return len;
+}
+
 static const struct device_ops null_ops = { .read = null_read, .write = null_write };
 static const struct device_ops zero_ops = { .read = zero_read, .write = null_write };
 static const struct device_ops serial_ops = { .write = ser_write };
-static const struct device_ops fb_ops = { .read = fb_read, .write = fb_write };
-
+static const struct device_ops fb_ops = { .read = fb_read, .write = fb_write, .mmap = fb_mmap };
+static const struct device_ops fbinfo_ops = { .read = fbinfo_read };
 
 void devfs_init() {
     struct limine_framebuffer *fb = responses.fb->framebuffers[0];
@@ -236,4 +281,5 @@ void devfs_init() {
     devfs_register("zero", &zero_ops, NULL, 0);
     devfs_register("console", &serial_ops, NULL, 0);
     devfs_register("fb0", &fb_ops, NULL, fb->pitch * fb->height);
+    devfs_register("fbinfo", &fbinfo_ops, NULL, sizeof(struct fb_info));
 }

@@ -9,6 +9,7 @@
 #include "../input/lapic.h"
 #include "../userspace/userspace.h"
 #include "../userspace/elf.h"
+#include "../devices/tsc.h"
 #include "../misc.h"
 #include "../responses.h"
 #include "../errno.h"
@@ -66,6 +67,7 @@ static struct thread *thread_alloc(void (*entry)(void *), void *arg, const char 
     t->state = THREAD_READY;
     t->owner = owner;
     t->timeslice = TIMESLICE_TICKS;
+    t->run_start_ns = 0;
 
     strcpy(t->name, name);
 
@@ -312,6 +314,12 @@ void schedule() {
     next->state = THREAD_RUNNING;
     next->timeslice = TIMESLICE_TICKS;
 
+    uint64_t now = tsc_ns();
+
+    __atomic_fetch_add(&old->owner->cpu_ns, now - old->run_start_ns, __ATOMIC_RELAXED);
+    
+    next->run_start_ns = now;
+
     if (next->owner->pml4_phys != old->owner->pml4_phys)
         __asm__ volatile ("mov %0, %%cr3" :: "r"(next->owner->pml4_phys) : "memory");
 
@@ -448,9 +456,13 @@ static int load_elf(struct process *proc, const uint8_t *img, size_t size) {
         if (ph.p_type != PT_LOAD || ph.p_memsz == 0)
             continue;
 
-        if (ph.p_vaddr % PAGE_SIZE != 0 || ph.p_vaddr < prev_end || ph.p_vaddr >= limit || ph.p_memsz > limit - ph.p_vaddr ||
-            ph.p_filesz > ph.p_memsz || ph.p_offset > size || ph.p_filesz > size - ph.p_offset)
-            return -1;
+        uint64_t delta = ph.p_vaddr % PAGE_SIZE;
+        uint64_t start = ph.p_vaddr - delta;
+
+        if (ph.p_offset % PAGE_SIZE != delta || start < prev_end || ph.p_vaddr >= limit ||
+            ph.p_memsz > limit - ph.p_vaddr || ph.p_filesz > ph.p_memsz ||
+            ph.p_offset > size || ph.p_filesz > size - ph.p_offset)
+            return -ENOEXEC;
 
         uint64_t flags = PTE_USER;
 
@@ -460,20 +472,24 @@ static int load_elf(struct process *proc, const uint8_t *img, size_t size) {
         if (!(ph.p_flags & PF_X))
             flags |= PTE_NX;
 
-        for (uint64_t off = 0; off < ph.p_memsz; off += PAGE_SIZE) {
+        uint64_t file_start = ph.p_offset - delta;
+        uint64_t filesz = ph.p_filesz + delta;
+        uint64_t memsz = ph.p_memsz + delta;
+
+        for (uint64_t off = 0; off < memsz; off += PAGE_SIZE) {
             const uint8_t *src = NULL;
             size_t n = 0;
 
-            if (off < ph.p_filesz) {
-                src = img + ph.p_offset + off;
-                n = ph.p_filesz - off < PAGE_SIZE ? ph.p_filesz - off : PAGE_SIZE;
+            if (off < filesz) {
+                src = img + file_start + off;
+                n = filesz - off < PAGE_SIZE ? filesz - off : PAGE_SIZE;
             }
 
-            if (thread_map_user_frame(proc, ph.p_vaddr + off, src, n, flags) != 0)
+            if (thread_map_user_frame(proc, start + off, src, n, flags) != 0)
                 return -ENOMEM;
         }
 
-        prev_end = ph.p_vaddr + ph.p_memsz;
+        prev_end = (ph.p_vaddr + ph.p_memsz + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
     }
 
     if (eh.e_entry >= limit)
@@ -578,6 +594,7 @@ struct process *proc_create(const void *image, size_t size, const char *name, ch
     proc->mmap_next = MMAP_BASE;
     proc->pml4_phys = paging_aspace_create(proc->pid);
     proc->err = err;
+    proc->cpu_ns = 0;
 
     if (!proc->pml4_phys)
         goto fail_proc;

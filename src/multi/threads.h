@@ -42,6 +42,7 @@ struct process {
     struct process *parent;
     struct process *children;
     struct process *sibling;
+    uint64_t cpu_ns;
 };
 
 typedef struct thread {
@@ -59,6 +60,7 @@ typedef struct thread {
     bool waiting_child;
     uint64_t user_rip, user_rsp, user_arg, user_fs;
     bool on_runq;
+    uint64_t run_start_ns;
 } thread_t;
 
 struct runq {

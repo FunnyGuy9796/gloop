@@ -19,6 +19,7 @@
 #include "fs/vfs.h"
 #include "fs/tarfs.h"
 #include "fs/devfs.h"
+#include "time.h"
 
 struct limine_responses responses;
 static struct kstack boot_stack;
@@ -159,14 +160,12 @@ static void timer_tick(struct interrupt_frame *f) {
 }
 
 static void kmain() {
-    serial_write("\x1b[2J\x1b[H");
-    fb_clear(0xff0000ff);
-
     scheduler_init(&boot_stack);
 
     irq_register(0x20, timer_tick);
     lapic_timer_calibrate();
     lapic_timer_start(0x20, TIMER_HZ);
+    time_init();
 
     syscall_init();
     vfs_init();

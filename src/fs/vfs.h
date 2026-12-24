@@ -49,6 +49,7 @@ struct vnode_ops {
     int (*readdir)(struct vnode *dir, uint64_t *cookie, struct dirent *out);
     ssize_t (*read)(struct vnode *vn, void *buf, size_t len, uint64_t off);
     ssize_t (*write)(struct vnode *vn, const void *buf, size_t len, uint64_t off);
+    int (*mmap)(struct vnode *vn, uint64_t off, uint64_t *phys);
     int (*truncate)(struct vnode *vn, uint64_t size);
     int (*open)(struct vnode *vn, int flags);
     int (*close)(struct vnode *vn);

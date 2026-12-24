@@ -13,6 +13,8 @@
 #include "../fs/vfs.h"
 #include "../fs/file.h"
 #include "../fs/kstat.h"
+#include "../time.h"
+#include "../devices/tsc.h"
 #include "../errno.h"
 
 #define MSR_EFER 0xc0000080
@@ -167,17 +169,79 @@ static int64_t sys_vm_map(uint64_t len, int prot) {
     return base;
 }
 
+static int64_t sys_mmap_file(uint64_t len, int prot, int flags, int fd, int64_t off) {
+    if (flags != MAP_SHARED || prot == PROT_NONE || len == 0 || len > (1ULL << 40) || off < 0 || off % PAGE_SIZE)
+        return -EINVAL;
+
+    struct file *f = fd_get(fd);
+
+    if (!f)
+        return -EBADF;
+
+    struct process *p = curr_thread->owner;
+    struct vnode *vn = f->vnode;
+    uint64_t mask = PAGE_SIZE - 1;
+    uint64_t size = (vn->size + mask) & ~mask;
+    int64_t ret = -EINVAL;
+
+    len = (len + mask) & ~mask;
+
+    if ((f->flags & O_ACCMODE) == O_WRONLY || ((prot & PROT_WRITE) && (f->flags & O_ACCMODE) != O_RDWR)) {
+        ret = -EACCES;
+
+        goto out;
+    }
+
+    if (!vn->ops->mmap) {
+        ret = -ENODEV;
+
+        goto out;
+    }
+
+    if ((uint64_t)off > size || len > size - off)
+        goto out;
+
+    ret = sys_vm_map(len, PROT_NONE);
+
+    if (ret < 0)
+        goto out;
+
+    uint64_t pte = PTE_USER | PTE_NX | PTE_DEVICE | PTE_PAT | PTE_PWT;
+
+    if (prot & PROT_WRITE)
+        pte |= PTE_WRITE;
+
+    for (uint64_t i = 0; i < len; i += PAGE_SIZE) {
+        uint64_t phys;
+        int err = vn->ops->mmap(vn, off + i, &phys);
+
+        if (!err && paging_map_user(p->pml4_phys, ret + i, phys, pte))
+            err = -ENOMEM;
+
+        if (err) {
+            for (uint64_t u = 0; u < i; u += PAGE_SIZE)
+                user_unmap_page(p, ret + u);
+
+            ret = err;
+
+            break;
+        }
+    }
+
+out:
+    file_put(f);
+
+    return ret;
+}
+
 static int64_t sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, int64_t off) {
-    (void)addr;                                     // address hints are ignored for now
+    (void)addr;
 
     if (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC))
         return -EINVAL;
 
-    if ((flags & (MAP_PRIVATE | MAP_SHARED)) != MAP_PRIVATE)
-        return -EINVAL;
-
     if (!(flags & MAP_ANONYMOUS))
-        return -ENOSYS;
+        return sys_mmap_file(len, prot, flags, fd, off);
 
     if (flags & ~(MAP_PRIVATE | MAP_ANONYMOUS))
         return -EINVAL;
@@ -473,17 +537,14 @@ uint64_t syscall_dispatch(struct syscall_frame *f) {
             __builtin_unreachable();
         }
 
-        case SYS_MMAP: {
+        case SYS_MMAP:
             return (uint64_t)sys_mmap(f->rdi, f->rsi, (int)f->rdx, (int)f->r10, (int)f->r8, (int64_t)f->r9);
-        }
 
-        case SYS_MUNMAP: {
+        case SYS_MUNMAP:
             return (uint64_t)sys_munmap(f->rdi, f->rsi);
-        }
 
-        case SYS_THREAD_CREATE: {
+        case SYS_THREAD_CREATE:
             return (uint64_t)sys_thread_create(f->rdi, f->rsi, f->rdx, f->r10);
-        }
 
         case SYS_THREAD_EXIT: {
             thread_exit();
@@ -491,50 +552,49 @@ uint64_t syscall_dispatch(struct syscall_frame *f) {
             __builtin_unreachable();
         }
 
-        case SYS_SPAWN: {
+        case SYS_SPAWN:
             return (uint64_t)sys_spawn((const char *)f->rdi, (char *const *)f->rsi, (char *const *)f->rdx);
-        }
 
-        case SYS_WAIT: {
+        case SYS_WAIT:
             return (uint64_t)proc_wait((int64_t)f->rdi, (int *)f->rsi, (int)f->rdx);
-        }
 
-        case SYS_SET_FS_BASE: {
+        case SYS_SET_FS_BASE:
             return (uint64_t)sys_set_fs_base(f->rdi);
-        }
 
-        case SYS_OPEN: {
+        case SYS_OPEN:
             return (uint64_t)sys_open((const char *)f->rdi, (uint32_t)f->rsi);
-        }
 
-        case SYS_WRITE: {
+        case SYS_WRITE:
             return (uint64_t)sys_write((int)f->rdi, (const void *)f->rsi, (size_t)f->rdx);
-        }
 
-        case SYS_READ: {
+        case SYS_READ:
             return (uint64_t)sys_read((int)f->rdi, (void *)f->rsi, (size_t)f->rdx);
-        }
 
-        case SYS_SEEK: {
+        case SYS_SEEK:
             return (uint64_t)sys_seek((int)f->rdi, (int64_t)f->rsi, (int)f->rdx);
-        }
 
-        case SYS_CLOSE: {
+        case SYS_CLOSE:
             return (uint64_t)sys_close((int)f->rdi);
-        }
 
-        case SYS_STAT: {
+        case SYS_STAT:
             return (uint64_t)sys_stat((const char *)f->rdi, (struct kstat *)f->rsi);
-        }
 
-        case SYS_FSTAT: {
+        case SYS_FSTAT:
             return (uint64_t)sys_fstat((int)f->rdi, (struct kstat *)f->rsi);
-        }
 
         case SYS_SLEEP: {
             thread_sleep(f->rdi);
 
             return 0;
+        }
+
+        case SYS_CLOCK_GET: {
+            int clock_id = (int)f->rdi;
+
+            if (clock_id == CLOCK_PROCESS_CPUTIME)
+                return curr_thread->owner->cpu_ns + (tsc_ns() - curr_thread->run_start_ns);
+
+            return (uint64_t)time_get_ns((int)f->rdi);
         }
         
         default: {
