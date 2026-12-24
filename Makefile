@@ -13,7 +13,7 @@ QEMUFLAGS := -M q35 -m 2G -serial stdio
 CC := /opt/x86_64-cross/bin/x86_64-elf-gcc
 LD := /opt/x86_64-cross/bin/x86_64-elf-ld
 
-OS_CC := x86_64-gloop-gcc
+OS_CC := /home/christopher/gloop/toolchain/bin/x86_64-gloop-gcc
 
 SRC_DIR   := src
 BUILD_DIR := build

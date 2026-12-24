@@ -1,6 +1,7 @@
 #include "devfs.h"
 #include "../output/serial.h"
 #include "../responses.h"
+#include "../errno.h"
 
 #define MAX_DEVICES 32
 #define NAME_LEN 32
@@ -44,7 +45,7 @@ int devfs_register(const char *name, const struct device_ops *ops, void *ctx, si
     n->vn.fs = mounted;
     n->vn.private = n;
     n->vn.size = size;
-    node_count++;
+    n->vn.ino = ++node_count;
 
     return 0;
 }
@@ -197,6 +198,7 @@ static ssize_t fb_read(void *ctx, void *buf, size_t len, uint64_t off) {
 
     if (off >= size)
         return 0;
+
     if (len > size - off)
         len = size - off;
 
@@ -211,7 +213,8 @@ static ssize_t fb_write(void *ctx, const void *buf, size_t len, uint64_t off) {
     uint64_t size = fb->pitch * fb->height;
 
     if (off >= size)
-        return 0;
+        return -ENOSPC;
+
     if (len > size - off)
         len = size - off;
 

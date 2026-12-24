@@ -2,10 +2,9 @@
 #define VFS_H
 
 #include "../misc.h"
+#include "kstat.h"
 
 #define MAX_DRIVES 16
-
-enum vnode_type { V_FILE, V_DIR, V_DEV };
 
 struct filesystem;
 
@@ -18,6 +17,7 @@ struct vnode {
     enum vnode_type type;
     size_t size;
     uint32_t refcount;
+    uint64_t ino;
     const struct vnode_ops *ops;
     struct filesystem *fs;
     void *private;

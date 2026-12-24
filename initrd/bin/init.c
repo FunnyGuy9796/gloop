@@ -3,7 +3,6 @@
 #include <unistd.h>
 #include <sys/gloop.h>
 #include <sys/wait.h>
-#include <sys/types.h>
 
 int main(int argc, char **argv, char **envp) {
     printf("welcome to %s\n", "gloop");

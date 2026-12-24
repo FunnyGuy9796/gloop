@@ -12,6 +12,7 @@
 #include "../memory/kheap.h"
 #include "../fs/vfs.h"
 #include "../fs/file.h"
+#include "../fs/kstat.h"
 #include "../errno.h"
 
 #define MSR_EFER 0xc0000080
@@ -418,6 +419,44 @@ static int64_t sys_close(int fd) {
     return 0;
 }
 
+static int stat_vnode(struct vnode *vn, struct kstat *ust) {
+    struct kstat st = {
+        .ino = vn->ino, .size = vn->size, .type = vn->type,
+    };
+
+    return copy_to_user(ust, &st, sizeof(st)) ? -EFAULT : 0;
+}
+
+static int64_t sys_stat(const char *upath, struct kstat *ust) {
+    char path[256];
+    struct vnode *vn;
+
+    if (copy_string_from_user(path, upath, sizeof(path)) < 0)
+        return -EFAULT;
+
+    if (vfs_lookup(path, &vn))
+        return -ENOENT;
+
+    int ret = stat_vnode(vn, ust);
+
+    vnode_put(vn);
+
+    return ret;
+}
+
+static int64_t sys_fstat(int fd, struct kstat *ust) {
+    struct file *f = fd_get(fd);
+
+    if (!f)
+        return -EBADF;
+
+    int ret = stat_vnode(f->vnode, ust);
+
+    file_put(f);
+
+    return ret;
+}
+
 void syscall_init() {
     wrmsr(MSR_EFER, rdmsr(MSR_EFER) | 1);
     wrmsr(MSR_STAR, ((uint64_t)0x10 << 48) | ((uint64_t)0x08 << 32));
@@ -482,6 +521,14 @@ uint64_t syscall_dispatch(struct syscall_frame *f) {
 
         case SYS_CLOSE: {
             return (uint64_t)sys_close((int)f->rdi);
+        }
+
+        case SYS_STAT: {
+            return (uint64_t)sys_stat((const char *)f->rdi, (struct kstat *)f->rsi);
+        }
+
+        case SYS_FSTAT: {
+            return (uint64_t)sys_fstat((int)f->rdi, (struct kstat *)f->rsi);
         }
 
         case SYS_SLEEP: {
