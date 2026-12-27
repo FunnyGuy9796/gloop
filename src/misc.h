@@ -30,6 +30,7 @@ int memcmp(const void *a, const void *b, size_t n);
 char *strcpy(char *restrict dest, const char *restrict src);
 int strcmp(const char *s1, const char *s2);
 size_t strlen(const char *s);
+char *strchr(const char *s, int c);
 void panic(const char *msg);
 
 #endif

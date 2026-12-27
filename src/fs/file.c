@@ -1,7 +1,7 @@
 #include <stdbool.h>
 #include "file.h"
 #include "../memory/kheap.h"
-#include "../errno.h"
+#include "../../third_party/mlibc/sysdeps/gloop/include/abi-bits/errno.h"
 
 int file_open(const char *path, uint32_t flags, struct file **out) {
     uint32_t mode = flags & O_ACCMODE;

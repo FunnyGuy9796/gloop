@@ -17,6 +17,7 @@ OS_CC := /home/christopher/gloop/toolchain/bin/x86_64-gloop-gcc
 
 SRC_DIR   := src
 BUILD_DIR := build
+SYSROOT := $(CURDIR)/sysroot
 
 CFLAGS := -g -O2 -pipe -Wall -Wextra -std=gnu11 \
 	-ffreestanding \
@@ -53,8 +54,8 @@ INITRD_STAGE := $(BUILD_DIR)/initrd-root
 INITRD := $(BUILD_DIR)/initrd.tar
 INITRD_DEPS  := $(shell find $(INITRD_DIR))
 
-INIT_SRC := $(INITRD_DIR)/bin/init.c
-TEST_SRC := $(INITRD_DIR)/bin/test.c
+PROGRAMS := init test shell ls cat mounts
+PROGRAM_BINS := $(addprefix $(INITRD_DIR)/bin/,$(PROGRAMS))
 
 .PHONY: all clean
 
@@ -72,18 +73,14 @@ $(BUILD_DIR)/%.s.o: $(SRC_DIR)/%.s
 	@mkdir -p $(dir $@)
 	$(CC) $(ASFLAGS) -c $< -o $@
 
-$(INITRD_DIR)/bin/init: $(INIT_SRC) $(wildcard $(SYSROOT)/usr/lib/libc.a)
+$(PROGRAM_BINS): $(INITRD_DIR)/bin/%: userspace/%.c $(wildcard $(SYSROOT)/usr/lib/libc.a)
+	@mkdir -p $(dir $@)
 	$(OS_CC) -static $< -o $@
 
-$(INITRD_DIR)/bin/test: $(TEST_SRC) $(wildcard $(SYSROOT)/usr/lib/libc.a)
-	$(OS_CC) -static $< -o $@
-
-$(INITRD): $(INITRD_DEPS) $(INITRD_DIR)/bin/init $(INITRD_DIR)/bin/test
+$(INITRD): $(INITRD_DEPS) $(PROGRAM_BINS)
 	rm -rf $(INITRD_STAGE)
 	mkdir -p $(INITRD_STAGE)/bin
 	cp -a $(INITRD_DIR)/. $(INITRD_STAGE)/
-	cp $(INITRD_DIR)/bin/init $(INITRD_STAGE)/bin/init
-	cp $(INITRD_DIR)/bin/test $(INITRD_STAGE)/bin/test
 	find $(INITRD_STAGE) -mindepth 1 -maxdepth 1 -printf '%P\0' | \
 		tar --format=ustar -cf $@ -C $(INITRD_STAGE) --null -T -
 
@@ -119,13 +116,12 @@ run-uefi: $(ISO)
 	$(QEMU) $(QEMUFLAGS) -bios $(OVMF) -cdrom $(ISO) -boot d
 
 clean:
-	rm -rf $(BUILD_DIR) bin $(ISO_ROOT) $(ISO)
+	rm -rf $(BUILD_DIR) bin $(ISO_ROOT) $(ISO) $(PROGRAM_BINS)
 
 -include $(DEPS)
 
 MLIBC_DIR := third_party/mlibc
 MLIBC_BUILD := $(MLIBC_DIR)/build
-SYSROOT := $(CURDIR)/sysroot
 CROSS_FILE := $(CURDIR)/toolchain-config/gloop.cross
 
 export PATH := $(CURDIR)/toolchain/bin:$(PATH)

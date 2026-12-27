@@ -1,6 +1,5 @@
 #include "gdt.h"
 #include "ist.h"
-#include "../multi/kstack.h"
 
 #define SEG_DESCTYPE(x) ((x) << 0x04)
 #define SEG_PRES(x) ((x) << 0x07)
@@ -17,6 +16,8 @@
 #define GDT_DATA_PL0 (SEG_DESCTYPE(1) | SEG_PRES(1) | SEG_SAVL(0) | SEG_LONG(0) | SEG_SIZE(1) | SEG_GRAN(1) | SEG_PRIV(0) | SEG_DATA_RDWR)
 #define GDT_CODE_PL3 (SEG_DESCTYPE(1) | SEG_PRES(1) | SEG_SAVL(0) | SEG_LONG(1) | SEG_SIZE(0) | SEG_GRAN(1) | SEG_PRIV(3) | SEG_CODE_EXRD)
 #define GDT_DATA_PL3 (SEG_DESCTYPE(1) | SEG_PRES(1) | SEG_SAVL(0) | SEG_LONG(0) | SEG_SIZE(1) | SEG_GRAN(1) | SEG_PRIV(3) | SEG_DATA_RDWR)
+
+#define DF_STACK_SIZE 0x4000
 
 struct gdt_ptr {
     uint16_t limit;
@@ -38,7 +39,7 @@ struct tss {
 } __attribute__((packed));
 
 static struct tss tss;
-static uint8_t df_stack[16384] __attribute__((aligned(16)));
+static uint8_t df_stack[DF_STACK_SIZE] __attribute__((aligned(16)));
 
 static uint64_t gdt_descriptor(uint32_t base, uint32_t limit, uint16_t flag) {
     uint64_t desc;
@@ -69,11 +70,8 @@ void gdt_init() {
     gdt[4] = gdt_descriptor(0, 0xfffff, (GDT_CODE_PL3));
 
     tss.iopb_offset = sizeof(tss);
-
-    struct kstack df_stack;
-
-    kstack_alloc(&df_stack, 0);
-    tss_set_ist(IST_DF, df_stack.top);
+    
+    tss_set_ist(IST_DF, (uint64_t)df_stack + DF_STACK_SIZE);
 
     gdt_set_tss(5, (uint64_t)&tss, sizeof(tss) - 1);
 

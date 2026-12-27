@@ -1,9 +1,9 @@
 #include <stdint.h>
 #include "kbd.h"
-#include "../output/serial.h"
+#include "tty.h"
 #include "../multi/threads.h"
 #include "../misc.h"
-#include "../errno.h"
+#include "../../third_party/mlibc/sysdeps/gloop/include/abi-bits/errno.h"
 
 #define PS2_DATA 0x60
 #define PS2_CMD  0x64
@@ -13,6 +13,13 @@ static uint8_t kbd_buf[KBD_BUF_SIZE];
 static uint32_t kbd_head;
 static uint32_t kbd_tail;
 static struct thread *kbd_waiter = NULL;
+static bool grabbed;
+static const char plain[] =
+    "\0\x1b" "1234567890-=\x7f" "\tqwertyuiop[]\n" "\0" "asdfghjkl;'`"
+    "\0" "\\zxcvbnm,./" "\0*\0 ";
+static const char shifted[] =
+    "\0\x1b" "!@#$%^&*()_+\x7f" "\tQWERTYUIOP{}\n" "\0" "ASDFGHJKL:\"~"
+    "\0" "|ZXCVBNM<>?" "\0*\0 ";
 
 static bool wait_write() {
     for (int i = 0; i < 100000; i++)
@@ -157,9 +164,49 @@ bool kbd_buffer_pop(uint8_t *sc) {
     return true;
 }
 
-void kbd_isr(struct interrupt_frame *f) {
-    uint8_t sc = inb(PS2_DATA);
+static char kbd_translate(uint8_t sc) {
+    static bool lshift, rshift, ctrl;
+    bool down = !(sc & 0x80);
+    uint8_t key = sc & 0x7f;
+
+    if (key == 0x2a) {
+        lshift = down;
+        
+        return 0;
+    }
     
-    kbd_buffer_push(sc);
-    kbd_wake();
+    if (key == 0x36) {
+        rshift = down;
+        
+        return 0;
+    }
+    
+    if (key == 0x1d) {
+        ctrl = down;
+        
+        return 0;
+    }
+
+    if (!down || key >= sizeof(plain) - 1)
+        return 0;
+
+    char c = (lshift || rshift) ? shifted[key] : plain[key];
+
+    return ctrl ? c & 0x1f : c;
+}
+
+void kbd_set_grab(bool on) {
+    grabbed = on;
+}
+
+void kbd_isr(struct interrupt_frame *f) {
+    (void)f;
+    uint8_t sc = inb(PS2_DATA);
+    char c = kbd_translate(sc);
+
+    if (grabbed) {
+        kbd_buffer_push(sc);
+        kbd_wake();
+    } else if (c)
+        tty_input(c);
 }

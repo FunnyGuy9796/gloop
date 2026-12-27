@@ -1,5 +1,4 @@
 #include "time.h"
-#include "input/lapic.h"
 #include "devices/rtc.h"
 #include "devices/tsc.h"
 #include "output/serial.h"

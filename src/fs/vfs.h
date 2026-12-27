@@ -5,6 +5,7 @@
 #include "kstat.h"
 
 #define MAX_DRIVES 16
+#define PATH_LEN 256
 
 struct filesystem;
 
@@ -53,10 +54,12 @@ struct vnode_ops {
     int (*truncate)(struct vnode *vn, uint64_t size);
     int (*open)(struct vnode *vn, int flags);
     int (*close)(struct vnode *vn);
+    int (*ioctl)(struct vnode *vn, unsigned long cmd, void *data);
     int (*release)(struct vnode *vn);
 };
 
 void vfs_init();
+const char *vfs_mount_name(int id);
 int vfs_mount(int drive, const struct fs_type *type, const void *arg);
 int vfs_lookup(const char *path, struct vnode **out);
 int vfs_get_root(int drive, struct vnode **out);
@@ -64,5 +67,7 @@ void vnode_ref(struct vnode *vn);
 void vnode_put(struct vnode *vn);
 
 char *vfs_read(const char *path, size_t *out_size);
+int vfs_ioctl(struct vnode *vn, unsigned long cmd, void *data);
+int vfs_resolve(const char *cwd, const char *path, char out[PATH_LEN]);
 
 #endif

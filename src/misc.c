@@ -96,6 +96,18 @@ size_t strlen(const char *s) {
     return (size_t)(p - s);
 }
 
+char *strchr(const char *s, int c) {
+    const char ch = (char)c;
+
+    for (;; ++s) {
+        if (*s == ch)
+            return (char *)s;
+            
+        if (*s == '\0')
+            return NULL;
+    }
+}
+
 void panic(const char *msg) {
     serial_write("\nKERNEL PANIC: ");
     serial_write(msg);

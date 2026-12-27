@@ -3,6 +3,7 @@
 #include <cpuid.h>
 #include "tsc.h"
 #include "../misc.h"
+#include "../output/serial.h"
 
 static uint64_t tsc_base, mult;
 
@@ -38,9 +39,8 @@ static uint64_t tsc_calibrate() {
 }
 
 void tsc_init() {
-    if (!tsc_invariant()) {
-        // log a warning: the rate may not be constant on this CPU
-    }
+    if (!tsc_invariant())
+        serial_write("[W] tsc.c: tsc invariant - the rate may not be constant on this CPU\n");
     
     mult = (1000000000ULL << 32) / tsc_calibrate();
     tsc_base = rdtsc();

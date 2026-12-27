@@ -9,6 +9,7 @@ struct device_ops {
     int (*mmap)(void *ctx, uint64_t off, uint64_t *phys);
     int (*open)(void *ctx, int flags);
     int (*close)(void *ctx);
+    int (*ioctl)(void *ctx, unsigned long cmd, void *data);
 };
 
 extern const struct fs_type devfs_type;

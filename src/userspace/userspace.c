@@ -13,9 +13,10 @@
 #include "../fs/vfs.h"
 #include "../fs/file.h"
 #include "../fs/kstat.h"
+#include "../fs/kdirent.h"
 #include "../time.h"
 #include "../devices/tsc.h"
-#include "../errno.h"
+#include "../../third_party/mlibc/sysdeps/gloop/include/abi-bits/errno.h"
 
 #define MSR_EFER 0xc0000080
 #define MSR_STAR 0xc0000081
@@ -294,6 +295,7 @@ static int64_t sys_spawn(const char *upath, char *const *uargv, char *const *uen
     char *img = NULL;
     size_t size, used = 0;
     struct spawn_args *args = kmalloc(sizeof(*args));
+    char cwd[PATH_LEN], resolved[PATH_LEN];
 
     if (!args) {
         ret = -ENOMEM;
@@ -309,7 +311,21 @@ static int64_t sys_spawn(const char *upath, char *const *uargv, char *const *uen
         goto out;
     }
 
-    int err = copy_string_array(uargv, args->argv, args->strings, &used);
+    struct process *curr = curr_thread->owner;
+
+    spin_lock(&curr->fds_lock);
+    strcpy(cwd, curr->cwd);
+    spin_unlock(&curr->fds_lock);
+
+    int err = vfs_resolve(cwd, args->path, resolved);
+    
+    if (err) {
+        ret = err;
+        
+        goto out;
+    }
+
+    err = copy_string_array(uargv, args->argv, args->strings, &used);
 
     if (!err)
         err = copy_string_array(uenvp, args->envp, args->strings, &used);
@@ -320,7 +336,7 @@ static int64_t sys_spawn(const char *upath, char *const *uargv, char *const *uen
         goto out;
     }
 
-    img = vfs_read(args->path, &size);
+    img = vfs_read(resolved, &size);
 
     if (!img) {
         ret = -ENOENT;
@@ -328,7 +344,7 @@ static int64_t sys_spawn(const char *upath, char *const *uargv, char *const *uen
         goto out;
     }
 
-    struct process *proc = proc_create(img, size, args->path, args->argv, args->envp, &err);
+    struct process *proc = proc_create(img, size, resolved, args->argv, args->envp, &err);
 
     ret = proc ? (int64_t)proc->pid : err;
 
@@ -356,14 +372,26 @@ static int64_t sys_set_fs_base(uint64_t addr) {
 }
 
 static int64_t sys_open(const char *upath, uint32_t flags) {
-    char path[256];
+    char path[PATH_LEN], cwd[PATH_LEN], resolved[PATH_LEN];
     long n = copy_string_from_user(path, upath, sizeof(path));
 
     if (n < 0)
         return n == -E2BIG ? -ENAMETOOLONG : n;
+    
+    struct process *proc = curr_thread->owner;
+
+    spin_lock(&proc->fds_lock);
+    strcpy(cwd, proc->cwd);
+    spin_unlock(&proc->fds_lock);
+
+    int err = vfs_resolve(cwd, path, resolved);
+    
+    if (err)
+        return err;
 
     struct file *f;
-    int err = file_open(path, flags, &f);
+    
+    err = file_open(resolved, flags, &f);
 
     if (err)
         return err;
@@ -491,25 +519,40 @@ static int64_t sys_close(int fd) {
 }
 
 static int stat_vnode(struct vnode *vn, struct kstat *ust) {
-    struct kstat st = {
-        .ino = vn->ino, .size = vn->size, .type = vn->type,
-    };
+    struct kstat st;
+
+    memset(&st, 0, sizeof(st));
+
+    st.ino = vn->ino;
+    st.size = vn->size;
+    st.type = vn->type;
 
     return copy_to_user(ust, &st, sizeof(st)) ? -EFAULT : 0;
 }
 
 static int64_t sys_stat(const char *upath, struct kstat *ust) {
-    char path[256];
+    char path[PATH_LEN], cwd[PATH_LEN], resolved[PATH_LEN];
     struct vnode *vn;
     long n = copy_string_from_user(path, upath, sizeof(path));
 
     if (n < 0)
         return n == -E2BIG ? -ENAMETOOLONG : n;
+    
+    struct process *proc = curr_thread->owner;
 
-    if (vfs_lookup(path, &vn))
+    spin_lock(&proc->fds_lock);
+    strcpy(cwd, proc->cwd);
+    spin_unlock(&proc->fds_lock);
+
+    int err = vfs_resolve(cwd, path, resolved);
+    
+    if (err)
+        return err;
+
+    if (vfs_lookup(resolved, &vn))
         return -ENOENT;
 
-    int ret = stat_vnode(vn, ust);
+    int64_t ret = (int64_t)stat_vnode(vn, ust);
 
     vnode_put(vn);
 
@@ -522,7 +565,115 @@ static int64_t sys_fstat(int fd, struct kstat *ust) {
     if (!f)
         return -EBADF;
 
-    int ret = stat_vnode(f->vnode, ust);
+    int64_t ret = (int64_t)stat_vnode(f->vnode, ust);
+
+    file_put(f);
+
+    return ret;
+}
+
+static long sys_ioctl(int fd, unsigned long cmd, void *uarg) {
+    struct file *f = fd_get(fd);
+
+    if (!f)
+        return -EBADF;
+
+    long ret = vfs_ioctl(f->vnode, cmd, uarg);
+
+    file_put(f);
+
+    return ret;
+}
+
+static int64_t sys_chdir(const char *upath) {
+    char path[PATH_LEN], cwd[PATH_LEN], resolved[PATH_LEN];
+    long n = copy_string_from_user(path, upath, sizeof(path));
+
+    if (n < 0)
+        return n == -E2BIG ? -ENAMETOOLONG : n;
+    
+    if (path[0] == '\0')
+        return -ENOENT;
+    
+    struct process *proc = curr_thread->owner;
+
+    spin_lock(&proc->fds_lock);
+    strcpy(cwd, proc->cwd);
+    spin_unlock(&proc->fds_lock);
+
+    int err = vfs_resolve(cwd, path, resolved);
+    
+    if (err)
+        return err;
+    
+    struct vnode *vn;
+
+    if (vfs_lookup(resolved, &vn))
+        return -ENOENT;
+    
+    bool is_dir = vn->type == V_DIR;
+
+    vnode_put(vn);
+
+    if (!is_dir)
+        return -ENOTDIR;
+
+    spin_lock(&proc->fds_lock);
+    strcpy(proc->cwd, resolved);
+    spin_unlock(&proc->fds_lock);
+
+    return 0;
+}
+
+static int64_t sys_getcwd(char *ubuf, size_t size) {
+    char cwd[PATH_LEN];
+    struct process *proc = curr_thread->owner;
+
+    spin_lock(&proc->fds_lock);
+    strcpy(cwd, proc->cwd);
+    spin_unlock(&proc->fds_lock);
+
+    size_t len = strlen(cwd) + 1;
+
+    if (len > size)
+        return -ERANGE;
+    
+    if (copy_to_user(ubuf, cwd, len))
+        return -EFAULT;
+    
+    return 0;
+}
+
+static int64_t sys_readdir(int fd, struct kdirent *uent) {
+    struct file *f = fd_get(fd);
+
+    if (!f)
+        return -EBADF;
+
+    struct vnode *vn = f->vnode;
+    int64_t ret = -ENOTDIR;
+
+    if (vn->type == V_DIR && vn->ops->readdir) {
+        struct dirent d;
+
+        memset(&d, 0, sizeof(d));
+
+        uint64_t cookie = f->offset;
+
+        ret = vn->ops->readdir(vn, &cookie, &d);
+
+        if (ret == 1) {
+            struct kdirent k = { .ino = d.ino, .type = d.type };
+
+            for (size_t i = 0; i < sizeof(k.name) - 1 && i < sizeof(d.name) && d.name[i]; i++)
+                k.name[i] = d.name[i];
+
+            if (copy_to_user(uent, &k, sizeof(k)))
+                ret = -EFAULT;
+            else
+                f->offset = cookie;
+        }
+    }
 
     file_put(f);
 
@@ -589,6 +740,18 @@ uint64_t syscall_dispatch(struct syscall_frame *f) {
 
         case SYS_FSTAT:
             return (uint64_t)sys_fstat((int)f->rdi, (struct kstat *)f->rsi);
+        
+        case SYS_IOCTL:
+            return (uint64_t)sys_ioctl((int)f->rdi, (unsigned long)f->rsi, (void *)f->rdx);
+        
+        case SYS_CHDIR:
+            return (uint64_t)sys_chdir((const char *)f->rdi);
+        
+        case SYS_GETCWD:
+            return (uint64_t)sys_getcwd((char *)f->rdi, (size_t)f->rsi);
+        
+        case SYS_READDIR:
+            return (uint64_t)sys_readdir((int)f->rdi, (struct kdirent *)f->rsi);
 
         case SYS_SLEEP: {
             thread_sleep(f->rdi);

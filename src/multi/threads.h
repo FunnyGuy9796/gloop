@@ -26,6 +26,10 @@ enum proc_state {
     PROC_ZOMBIE
 };
 
+struct waitq {
+    char unused;
+};
+
 struct process {
     uint64_t pml4_phys;
     uint64_t pid;
@@ -34,6 +38,7 @@ struct process {
     uint64_t mmap_next;
     struct file *fds[MAX_FDS];
     spinlock_t fds_lock;
+    char cwd[256];
     enum proc_state state;
     int exit_status;
     int *err;
@@ -61,6 +66,7 @@ typedef struct thread {
     uint64_t user_rip, user_rsp, user_arg, user_fs;
     bool on_runq;
     uint64_t run_start_ns;
+    struct waitq *waiting_on;
 } thread_t;
 
 struct runq {
@@ -88,6 +94,8 @@ void schedule();
 bool runq_check();
 void sleepq_push(struct thread *t);
 void sleepq_remove(struct thread *t);
+int waitq_sleep(struct waitq *q);
+void waitq_wake_all(struct waitq *q);
 struct process *proc_create(const void *image, size_t size, const char *name, char *const argv[], char *const envp[], int *err);
 void proc_kill(struct process *proc, int status);
 int64_t proc_wait(int64_t pid, int *ustatus, int options);

@@ -21,7 +21,7 @@ static void put_pixel(void *fb, const struct fb_info *info, uint32_t x, uint32_t
              ((uint32_t)b << info->blue_shift);
 }
 
-int main(int argc, char **argv, char **envp) {
+int main(int argc, char **argv) {
     struct stat st;
 
     printf("this is a second userspace process spawned from the first one\n");
@@ -50,9 +50,6 @@ int main(int argc, char **argv, char **envp) {
     
     close(fb_fd);
 
-    for (size_t i = 0; i < st.st_size / 4; i++)
-        fb[i] = 0x000000ff;
-
     struct fb_info info;
     int info_fd = open("1:/fbinfo", O_RDONLY);
 
@@ -64,8 +61,8 @@ int main(int argc, char **argv, char **envp) {
 
     close(info_fd);
 
-    for (size_t y = 50; y <= 150; y++) {
-        for (size_t x = 50; x <= 400; x++)
+    for (size_t y = 200; y <= 350; y++) {
+        for (size_t x = 200; x <= 400; x++)
             put_pixel(fb, &info, x, y, 0xff, 0x00, 0x00);
     }
 

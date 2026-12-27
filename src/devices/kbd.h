@@ -11,6 +11,7 @@ void kbd_data(uint8_t d);
 void kbd_flush();
 bool kbd_init();
 bool kbd_buffer_pop(uint8_t *sc);
+void kbd_set_grab(bool on);
 void kbd_isr(struct interrupt_frame *f);
 
 #endif

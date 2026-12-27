@@ -1,9 +1,11 @@
 #include "devfs.h"
 #include "../output/serial.h"
+#include "../output/fbcon.h"
 #include "../devices/kbd.h"
+#include "../devices/tty.h"
 #include "../responses.h"
-#include "../errno.h"
 #include "file.h"
+#include "../../third_party/mlibc/sysdeps/gloop/include/abi-bits/errno.h"
 #include "../../third_party/mlibc/sysdeps/gloop/include/sys/fbinfo.h"
 
 #define MAX_DEVICES 32
@@ -142,6 +144,15 @@ static int devfs_close(struct vnode *vn) {
     return n->ops->close ? n->ops->close(n->ctx) : 0;
 }
 
+static int devfs_ioctl(struct vnode *vn, unsigned long cmd, void *data) {
+    if (vn->type != V_DEV)
+        return -ENOTTY;
+
+    struct dev_node *n = vn->private;
+
+    return n->ops->ioctl ? n->ops->ioctl(n->ctx, cmd, data) : -ENOTTY;
+}
+
 static const struct vnode_ops devfs_vnode_ops = {
     .lookup = devfs_lookup,
     .readdir = devfs_readdir,
@@ -149,7 +160,8 @@ static const struct vnode_ops devfs_vnode_ops = {
     .write = devfs_write,
     .mmap = devfs_mmap,
     .open = devfs_open,
-    .close = devfs_close
+    .close = devfs_close,
+    .ioctl = devfs_ioctl
 };
 
 static int devfs_get_root(struct filesystem *fs, struct vnode **out) {
@@ -188,19 +200,25 @@ static int devfs_mount(struct filesystem *fs, const void *arg) {
 const struct fs_type devfs_type = { .name = "devfs", .mount = devfs_mount };
 
 static ssize_t null_read(void *ctx, void *buf, size_t len, uint64_t off) {
-    (void)ctx; (void)buf; (void)len; (void)off;
+    (void)ctx;
+    (void)buf;
+    (void)len;
+    (void)off;
 
     return 0;
 }
 
 static ssize_t null_write(void *ctx, const void *buf, size_t len, uint64_t off) {
-    (void)ctx; (void)buf; (void)off;
+    (void)ctx;
+    (void)buf;
+    (void)off;
 
     return len;
 }
 
 static ssize_t zero_read(void *ctx, void *buf, size_t len, uint64_t off) {
-    (void)ctx; (void)off;
+    (void)ctx;
+    (void)off;
 
     memset(buf, 0, len);
 
@@ -208,7 +226,8 @@ static ssize_t zero_read(void *ctx, void *buf, size_t len, uint64_t off) {
 }
 
 static ssize_t ser_write(void *ctx, const void *buf, size_t len, uint64_t off) {
-    (void)ctx; (void)off;
+    (void)ctx;
+    (void)off;
     const char *p = buf;
     char chunk[65];
 
@@ -263,6 +282,9 @@ static int fb_mmap(void *ctx, uint64_t off, uint64_t *phys) {
     (void)ctx;
     struct limine_framebuffer *fb = responses.fb->framebuffers[0];
 
+    if (off >= fb->pitch * fb->height)
+        return -EINVAL;
+
     *phys = (uint64_t)fb->address - responses.hhdm->offset + off;
 
     return 0;
@@ -300,8 +322,11 @@ static int kbd_open(void *ctx, int flags) {
 
     if (kbd_is_open) {
         irq_restore(irq);
+
         return -EBUSY;
     }
+
+    kbd_set_grab(true);
 
     kbd_is_open = true;
     kbd_nonblock = flags & O_NONBLOCK;
@@ -319,6 +344,8 @@ static int kbd_close(void *ctx) {
     (void)ctx;
 
     kbd_is_open = false;
+
+    kbd_set_grab(false);
 
     return 0;
 }
@@ -347,20 +374,100 @@ static ssize_t kbd_buf_read(void *ctx, void *buf, size_t len, uint64_t off) {
     return n ? (ssize_t)n : -EAGAIN;
 }
 
+static ssize_t console_read(void *ctx, void *buf, size_t len, uint64_t off) {
+    (void)ctx;
+    (void)off;
+
+    if (len == 0)
+        return 0;
+
+    return 0;
+}
+
+static ssize_t console_write(void *ctx, const void *buf, size_t len, uint64_t off) {
+    (void)ctx;
+    (void)off;
+    const char *p = buf;
+    char chunk[65];
+
+    for (size_t done = 0; done < len;) {
+        size_t n = len - done < 64 ? len - done : 64;
+
+        memcpy(chunk, p + done, n);
+
+        chunk[n] = '\0';
+
+        fbcon_write(chunk);
+
+        done += n;
+    }
+
+    return len;
+}
+
+static ssize_t mounts_read(void *ctx, void *buf, size_t len, uint64_t off) {
+    (void)ctx;
+    char text[512];
+    size_t n = 0;
+
+    for (int id = 0; id < MAX_DRIVES; id++) {
+        const char *name = vfs_mount_name(id);
+        
+        if (!name || n + strlen(name) + 16 > sizeof(text))
+            continue;
+
+        char digits[10];
+        int d = 0, v = id;
+
+        do {
+            digits[d++] = '0' + v % 10;
+            v /= 10;
+        } while (v);
+
+        while (d)
+            text[n++] = digits[--d];
+
+        memcpy(text + n, ":/ ", 3);
+
+        n += 3;
+
+        memcpy(text + n, name, strlen(name));
+
+        n += strlen(name);
+        text[n++] = '\n';
+    }
+
+    if (off >= n)
+        return 0;
+
+    if (len > n - off)
+        len = n - off;
+
+    memcpy(buf, text + off, len);
+
+    return len;
+}
+
 static const struct device_ops null_ops = { .read = null_read, .write = null_write };
 static const struct device_ops zero_ops = { .read = zero_read, .write = null_write };
 static const struct device_ops serial_ops = { .write = ser_write };
 static const struct device_ops fb_ops = { .read = fb_read, .write = fb_write, .mmap = fb_mmap };
 static const struct device_ops fbinfo_ops = { .read = fbinfo_read };
 static const struct device_ops kbd_ops = { .open = kbd_open, .close = kbd_close, .read = kbd_buf_read };
+static const struct device_ops console_ops = { .read = console_read, .write = console_write };
+static const struct device_ops tty_ops = { .read = tty_read, .write = tty_write, .ioctl = tty_ioctl };
+static const struct device_ops mounts_ops = { .read = mounts_read };
 
 void devfs_init() {
     struct limine_framebuffer *fb = responses.fb->framebuffers[0];
 
     devfs_register("null", &null_ops, NULL, 0);
     devfs_register("zero", &zero_ops, NULL, 0);
-    devfs_register("console", &serial_ops, NULL, 0);
+    devfs_register("serial", &serial_ops, NULL, 0);
     devfs_register("fb0", &fb_ops, NULL, fb->pitch * fb->height);
     devfs_register("fbinfo", &fbinfo_ops, NULL, sizeof(struct fb_info));
     devfs_register("kbd", &kbd_ops, NULL, 0);
+    devfs_register("console", &console_ops, NULL, 0);
+    devfs_register("tty", &tty_ops, NULL, 0);
+    devfs_register("mounts", &mounts_ops, NULL, 0);
 }

@@ -2,6 +2,7 @@
 #include "vfs.h"
 #include "../memory/kheap.h"
 #include "../multi/spinlock.h"
+#include "../../third_party/mlibc/sysdeps/gloop/include/abi-bits/errno.h"
 
 static struct filesystem *drives[MAX_DRIVES];
 static spinlock_t drives_lock, ref_lock;
@@ -9,6 +10,19 @@ static bool reserved[MAX_DRIVES];
 
 void vfs_init() {
     memset(drives, 0, sizeof(drives));
+}
+
+const char *vfs_mount_name(int id) {
+    if (id < 0 || id >= MAX_DRIVES)
+        return NULL;
+
+    spin_lock(&drives_lock);
+
+    struct filesystem *fs = drives[id];
+    
+    spin_unlock(&drives_lock);
+
+    return fs ? fs->type->name : NULL;
 }
 
 int vfs_mount(int drive, const struct fs_type *type, const void *arg) {
@@ -197,4 +211,73 @@ done:
     vnode_put(vn);
 
     return buf;
+}
+
+int vfs_ioctl(struct vnode *vn, unsigned long cmd, void *data) {
+    if (!vn->ops->ioctl)
+        return -ENOTTY;
+
+    return vn->ops->ioctl(vn, cmd, data);
+}
+
+int vfs_resolve(const char *cwd, const char *path, char out[PATH_LEN]) {
+    size_t d = 0;
+
+    while (path[d] >= '0' && path[d] <= '9')
+        d++;
+    
+    bool has_mount = d && path[d] == ':';
+    const char *src = has_mount ? path : cwd;
+    size_t root = strchr(src, ':') - src + 1;
+
+    if (root + 2 > PATH_LEN)
+        return -ENAMETOOLONG;
+    
+    memcpy(out, src, root);
+
+    out[root] = '/';
+
+    size_t len = root + 1;
+    const char *parts[2] = {
+        !has_mount && path[0] != '/' ? cwd + root : "",
+        has_mount ? path + root : path
+    };
+
+    for (int i = 0; i < 2; i++) {
+        for (const char *p = parts[i]; *p;) {
+            size_t n = 0;
+
+            while (p[n] && p[n] != '/')
+                n++;
+            
+            if (n == 2 && p[0] == '.' && p[1] == '.') {
+                while (len > root + 1 && out[len - 1] != '/')
+                    len--;
+                
+                if (len > root + 1)
+                    len--;
+            } else if (n && !(n == 1 && p[0] == '.')) {
+                bool slash = len > root + 1;
+
+                if (len + slash + n >= PATH_LEN)
+                    return -ENAMETOOLONG;
+                
+                if (slash)
+                    out[len++] = '/';
+                
+                memcpy(out + len, p, n);
+
+                len += n;
+            }
+
+            p += n;
+
+            if (*p == '/')
+                p++;
+        }
+    }
+
+    out[len] = '\0';
+
+    return 0;
 }

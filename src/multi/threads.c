@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include "threads.h"
 #include "../output/serial.h"
+#include "../output/fbcon.h"
 #include "../memory/gdt.h"
 #include "../memory/pmm.h"
 #include "../memory/paging.h"
@@ -10,9 +11,10 @@
 #include "../userspace/userspace.h"
 #include "../userspace/elf.h"
 #include "../devices/tsc.h"
+#include "../devices/tty.h"
 #include "../misc.h"
 #include "../responses.h"
-#include "../errno.h"
+#include "../../third_party/mlibc/sysdeps/gloop/include/abi-bits/errno.h"
 
 #define MSR_FS_BASE 0xc0000100
 
@@ -370,6 +372,35 @@ void sleepq_remove(struct thread *t) {
     t->state = THREAD_READY;
 }
 
+int waitq_sleep(struct waitq *q) {
+    curr_thread->waiting_on = q;
+    curr_thread->wake_tick = UINT64_MAX;
+
+    sleepq_push(curr_thread);
+    schedule();
+
+    curr_thread->waiting_on = NULL;
+
+    return 0;
+}
+
+void waitq_wake_all(struct waitq *q) {
+    uint64_t flags = irq_save();
+
+    for (struct thread *t = sleepq.head, *next; t; t = next) {
+        next = t->next;
+
+        if (t->waiting_on == q) {
+            t->waiting_on = NULL;
+
+            sleepq_remove(t);
+            runq_push(t);
+        }
+    }
+
+    irq_restore(flags);
+}
+
 extern void enter_user(uint64_t rip, uint64_t rsp, uint64_t arg);
 
 static void user_entry(void *arg) {
@@ -612,10 +643,12 @@ struct process *proc_create(const void *image, size_t size, const char *name, ch
     if (proc->parent == &kernel_proc) {
         struct file *con;
 
-        if (file_open("1:/console", O_RDWR, &con) != 0)
+        if (file_open("1:/tty", O_RDWR, &con) != 0)
             goto fail_aspace;
 
         proc->fds[0] = proc->fds[1] = proc->fds[2] = con;
+        
+        strcpy(proc->cwd, "0:/");
 
         file_ref(con);
         file_ref(con);
@@ -624,11 +657,13 @@ struct process *proc_create(const void *image, size_t size, const char *name, ch
 
         for (int i = 0; i < 3; i++) {
             if (proc->parent->fds[i]) {
-                file_ref(proc->parent->fds[i]);
-
                 proc->fds[i] = proc->parent->fds[i];
+                
+                file_ref(proc->parent->fds[i]);
             }
         }
+
+        strcpy(proc->cwd, curr_thread->owner->cwd);
 
         spin_unlock(&proc->parent->fds_lock);
     }
@@ -693,6 +728,12 @@ void proc_kill(struct process *proc, int status) {
 
     proc->state = PROC_DYING;
     proc->exit_status = status;
+
+    if (proc == graphics_owner) {
+        graphics_owner = NULL;
+
+        fbcon_set_graphics(false);
+    }
 
     bool killing_self = false;
 

@@ -5,7 +5,9 @@
 #include "responses.h"
 #include "misc.h"
 #include "output/fb.h"
+#include "output/psf.h"
 #include "output/serial.h"
+#include "output/fbcon.h"
 #include "memory/gdt.h"
 #include "memory/ist.h"
 #include "memory/pmm.h"
@@ -106,6 +108,9 @@ void kinit() {
     responses.exec_addr = exec_addr_request.response;
     responses.mods = mods_request.response;
     
+    serial_init();
+    serial_write("\033[2J\033[H");
+
     gdt_init();
     idt_init();
     pmm_init();
@@ -199,6 +204,11 @@ static void kmain() {
     
     if (vfs_mount(1, &devfs_type, NULL) != 0)
         panic("failed to mount devfs");
+
+    if (psf2_init("0:/share/font.psf") != 0)
+        panic("failed to load PSF file");
+
+    fbcon_init();
     
     size_t size;
     char *init = vfs_read("0:/bin/init", &size);
