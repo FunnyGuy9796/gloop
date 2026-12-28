@@ -1,11 +1,11 @@
 #include <stdio.h>
 
-int main(void) {
+int main() {
     FILE *f = fopen("1:/mounts", "r");
 
     if (!f) {
         perror("mounts");
-        
+
         return 1;
     }
 

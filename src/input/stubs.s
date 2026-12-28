@@ -68,6 +68,12 @@ ISR_NOERR 31
 .endr
 
 isr_common:
+    testb $3, 24(%rsp)
+    jz 1f
+
+    swapgs
+
+1:
     pushq %rax
     pushq %rcx
     pushq %rdx
@@ -106,6 +112,12 @@ isr_common:
     popq %rcx
     popq %rax
 
-    addq $16, %rsp
+    testb $3, 24(%rsp)
+    jz 2f
 
+    swapgs
+    
+2:
+    addq $16, %rsp
+    
     iretq

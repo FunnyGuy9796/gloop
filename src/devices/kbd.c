@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include "kbd.h"
 #include "tty.h"
+#include "../memory/gdt.h"
 #include "../multi/threads.h"
 #include "../misc.h"
 #include "../../third_party/mlibc/sysdeps/gloop/include/abi-bits/errno.h"
@@ -35,35 +36,37 @@ static bool kbd_buffer_empty() {
 }
 
 static void kbd_wake() {
+    uint64_t flags = sched_lock();
     struct thread *t = kbd_waiter;
-
-    if (!t)
-        return;
-
-    kbd_waiter = NULL;
-
-    sleepq_remove(t);
-    runq_push(t);
+ 
+    if (t) {
+        kbd_waiter = NULL;
+ 
+        sleepq_remove(t);
+        runq_push(t);
+    }
+ 
+    sched_unlock(flags);
 }
 
 int kbd_wait() {
-    uint64_t flags = irq_save();
+    uint64_t flags = sched_lock();
 
     while (kbd_buffer_empty()) {
         if (kbd_waiter) {
-            irq_restore(flags);
+            sched_unlock(flags);
 
             return -EBUSY;
         }
 
-        kbd_waiter = curr_thread;
-        curr_thread->wake_tick = UINT64_MAX;
+        kbd_waiter = current_thread();
+        current_thread()->wake_tick = UINT64_MAX;
 
-        sleepq_push(curr_thread);
+        sleepq_push(current_thread());
         schedule();
     }
 
-    irq_restore(flags);
+    sched_unlock(flags);
 
     return 0;
 }

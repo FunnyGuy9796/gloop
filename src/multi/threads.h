@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "kstack.h"
+#include "../memory/gdt.h"
+#include "../multi/spinlock.h"
 #include "../fs/file.h"
 
 #define TIMESLICE_TICKS 10
@@ -48,6 +50,7 @@ struct process {
     struct process *children;
     struct process *sibling;
     uint64_t cpu_ns;
+    spinlock_t as_lock;
 };
 
 typedef struct thread {
@@ -73,15 +76,26 @@ struct runq {
     struct thread *head, *tail;
 };
 
-extern struct thread *curr_thread;
-extern struct thread *idle_thread;
 extern struct runq sleepq;
 extern volatile uint64_t ticks;
 extern struct process kernel_proc;
 extern uint64_t init_pid;
 extern struct process *init_proc;
 
+static inline struct thread *current_thread(void) {
+    struct thread *t;
+
+    __asm__ volatile ("movq %%gs:%c1, %0" : "=r"(t) : "i"(__builtin_offsetof(struct cpu, curr_thread)));
+
+    return t;
+}
+
 void scheduler_init(const struct kstack *boot_stack);
+void scheduler_init_ap(struct thread *idle, const struct kstack *stack);
+uint64_t sched_lock();
+void sched_unlock(uint64_t irq);
+void sched_unlock_new();
+void thread_check_kill();
 void thread_exit();
 void thread_reap();
 struct thread *thread_create(void (*entry)(void *), void *arg, const char *name, struct process *owner);
@@ -96,7 +110,7 @@ void sleepq_push(struct thread *t);
 void sleepq_remove(struct thread *t);
 int waitq_sleep(struct waitq *q);
 void waitq_wake_all(struct waitq *q);
-struct process *proc_create(const void *image, size_t size, const char *name, char *const argv[], char *const envp[], int *err);
+struct process *proc_create(const void *image, size_t size, const char *name, char *const argv[], char *const envp[], int *err, uint64_t *pid_out);
 void proc_kill(struct process *proc, int status);
 int64_t proc_wait(int64_t pid, int *ustatus, int options);
 

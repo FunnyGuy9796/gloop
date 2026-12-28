@@ -102,7 +102,7 @@ int pmm_init() {
 }
 
 uint64_t pmm_alloc(enum frame_type type, uint64_t owner) {
-    uint64_t flags = irq_save();
+    uint64_t irq = irq_save();
 
     spin_lock(&lock);
 
@@ -117,19 +117,19 @@ uint64_t pmm_alloc(enum frame_type type, uint64_t owner) {
         frame_db[f] = (struct frame){ .type = type, .owner = owner };
 
         spin_unlock(&lock);
-        irq_restore(flags);
+        irq_restore(irq);
 
         return f * PAGE_SIZE;
     }
 
     spin_unlock(&lock);
-    irq_restore(flags);
+    irq_restore(irq);
 
     return 0;
 }
 
 void pmm_free(uint64_t phys) {
-    uint64_t flags = irq_save();
+    uint64_t irq = irq_save();
 
     spin_lock(&lock);
 
@@ -138,7 +138,7 @@ void pmm_free(uint64_t phys) {
     if (phys % PAGE_SIZE != 0 || !fr || fr->type == FRAME_RESERVED) {
         serial_write("[E] pmm.c: pmm_free() -> invalid or reserved frame\n");
         spin_unlock(&lock);
-        irq_restore(flags);
+        irq_restore(irq);
 
         return;
     }
@@ -146,7 +146,7 @@ void pmm_free(uint64_t phys) {
     if (!test(phys / PAGE_SIZE)) {
         serial_write("[E] pmm.c: pmm_free() -> double free\n");
         spin_unlock(&lock);
-        irq_restore(flags);
+        irq_restore(irq);
 
         return;
     }
@@ -154,7 +154,7 @@ void pmm_free(uint64_t phys) {
     if (fr->map_count != 0) {
         serial_write("[E] pmm.c: pmm_free() -> frame still mapped\n");
         spin_unlock(&lock);
-        irq_restore(flags);
+        irq_restore(irq);
 
         return;
     }
@@ -163,7 +163,7 @@ void pmm_free(uint64_t phys) {
 
     set_free(phys / PAGE_SIZE);
     spin_unlock(&lock);
-    irq_restore(flags);
+    irq_restore(irq);
 }
 
 struct frame *pmm_frame(uint64_t phys) {
@@ -182,7 +182,7 @@ uint64_t pmm_alloc_contiguous(enum frame_type type, uint64_t owner, uint64_t cou
     if (align & (align - 1))
         return 0;
     
-    uint64_t flags = irq_save();
+    uint64_t irq = irq_save();
 
     spin_lock(&lock);
 
@@ -215,7 +215,7 @@ uint64_t pmm_alloc_contiguous(enum frame_type type, uint64_t owner, uint64_t cou
             }
 
             spin_unlock(&lock);
-            irq_restore(flags);
+            irq_restore(irq);
 
             return start * PAGE_SIZE;
         }
@@ -224,7 +224,7 @@ uint64_t pmm_alloc_contiguous(enum frame_type type, uint64_t owner, uint64_t cou
     }
 
     spin_unlock(&lock);
-    irq_restore(flags);
+    irq_restore(irq);
 
     return 0;
 }

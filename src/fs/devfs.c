@@ -3,6 +3,7 @@
 #include "../output/fbcon.h"
 #include "../devices/kbd.h"
 #include "../devices/tty.h"
+#include "../multi/spinlock.h"
 #include "../responses.h"
 #include "file.h"
 #include "../../third_party/mlibc/sysdeps/gloop/include/abi-bits/errno.h"
@@ -13,6 +14,7 @@
 
 static bool kbd_is_open;
 static bool kbd_nonblock;
+static spinlock_t kbd_lock;
 
 struct dev_node {
     struct vnode vn;
@@ -318,24 +320,22 @@ static ssize_t fbinfo_read(void *ctx, void *buf, size_t len, uint64_t off) {
 static int kbd_open(void *ctx, int flags) {
     (void)ctx;
 
-    uint64_t irq = irq_save();
-
-    if (kbd_is_open) {
-        irq_restore(irq);
-
+    if (__atomic_exchange_n(&kbd_is_open, true, __ATOMIC_ACQUIRE))
         return -EBUSY;
-    }
 
-    kbd_set_grab(true);
-
-    kbd_is_open = true;
     kbd_nonblock = flags & O_NONBLOCK;
 
     uint8_t sc;
+    uint64_t irq = irq_save();
+
+    spin_lock(&kbd_lock);
 
     while (kbd_buffer_pop(&sc));
 
+    spin_unlock(&kbd_lock);
     irq_restore(irq);
+
+    kbd_set_grab(true);
 
     return 0;
 }
@@ -343,9 +343,8 @@ static int kbd_open(void *ctx, int flags) {
 static int kbd_close(void *ctx) {
     (void)ctx;
 
-    kbd_is_open = false;
-
     kbd_set_grab(false);
+    __atomic_store_n(&kbd_is_open, false, __ATOMIC_RELEASE);
 
     return 0;
 }
@@ -368,8 +367,15 @@ static ssize_t kbd_buf_read(void *ctx, void *buf, size_t len, uint64_t off) {
             return rc;
     }
 
+    uint64_t irq = irq_save();
+
+    spin_lock(&kbd_lock);
+
     while (n < len && kbd_buffer_pop(&sc))
         out[n++] = sc;
+    
+    spin_unlock(&kbd_lock);
+    irq_restore(irq);
     
     return n ? (ssize_t)n : -EAGAIN;
 }

@@ -6,5 +6,6 @@
 #define IST_MC 3
 
 void ist_init();
+void ist_init_cpu();
 
 #endif

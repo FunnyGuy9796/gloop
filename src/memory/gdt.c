@@ -1,5 +1,7 @@
 #include "gdt.h"
 #include "ist.h"
+#include "../input/lapic.h"
+#include "../responses.h"
 
 #define SEG_DESCTYPE(x) ((x) << 0x04)
 #define SEG_PRES(x) ((x) << 0x07)
@@ -19,27 +21,16 @@
 
 #define DF_STACK_SIZE 0x4000
 
+#define MSR_GS_BASE 0xc0000101
+#define MSR_KERNEL_GS_BASE 0xc0000102
+
 struct gdt_ptr {
     uint16_t limit;
     uint64_t base;
 } __attribute__((packed));
 
-static uint64_t gdt[7];
-
-struct tss {
-    uint32_t reserved0;
-    uint64_t rsp0;
-    uint64_t rsp1;
-    uint64_t rsp2;
-    uint64_t reserved1;
-    uint64_t ist[7];
-    uint64_t reserved2;
-    uint16_t reserved3;
-    uint16_t iopb_offset;
-} __attribute__((packed));
-
-static struct tss tss;
 static uint8_t df_stack[DF_STACK_SIZE] __attribute__((aligned(16)));
+static struct cpu bsp_cpu;
 
 static uint64_t gdt_descriptor(uint32_t base, uint32_t limit, uint16_t flag) {
     uint64_t desc;
@@ -57,25 +48,30 @@ static uint64_t gdt_descriptor(uint32_t base, uint32_t limit, uint16_t flag) {
     return desc;
 }
 
-static void gdt_set_tss(int idx, uint64_t base, uint32_t limit) {
-    gdt[idx] = (limit & 0xffff) | ((base & 0xffffff) << 16) | ((uint64_t)0x89 << 40) | ((uint64_t)((limit >> 16) & 0xf) << 48) | ((base & 0xff000000) << 32);
-    gdt[idx + 1] = base >> 32;
+static void gdt_set_tss(uint64_t *gdt, uint64_t base, uint32_t limit) {
+    gdt[5] = (limit & 0xffff) | ((base & 0xffffff) << 16) | ((uint64_t)0x89 << 40) | ((uint64_t)((limit >> 16) & 0xf) << 48) | ((base & 0xff000000) << 32);
+    gdt[6] = base >> 32;
 }
 
-void gdt_init() {
-    gdt[0] = 0;
-    gdt[1] = gdt_descriptor(0, 0xfffff, (GDT_CODE_PL0));
-    gdt[2] = gdt_descriptor(0, 0xfffff, (GDT_DATA_PL0));
-    gdt[3] = gdt_descriptor(0, 0xfffff, (GDT_DATA_PL3));
-    gdt[4] = gdt_descriptor(0, 0xfffff, (GDT_CODE_PL3));
+void cpu_set_current(struct cpu *cpu) {
+    cpu->self = cpu;
 
-    tss.iopb_offset = sizeof(tss);
-    
-    tss_set_ist(IST_DF, (uint64_t)df_stack + DF_STACK_SIZE);
+    wrmsr(MSR_GS_BASE, (uint64_t)cpu);
+    wrmsr(MSR_KERNEL_GS_BASE, 0);
+}
 
-    gdt_set_tss(5, (uint64_t)&tss, sizeof(tss) - 1);
+void gdt_init_cpu(struct cpu *cpu) {
+    cpu->gdt[0] = 0;
+    cpu->gdt[1] = gdt_descriptor(0, 0xfffff, GDT_CODE_PL0);
+    cpu->gdt[2] = gdt_descriptor(0, 0xfffff, GDT_DATA_PL0);
+    cpu->gdt[3] = gdt_descriptor(0, 0xfffff, GDT_DATA_PL3);
+    cpu->gdt[4] = gdt_descriptor(0, 0xfffff, GDT_CODE_PL3);
 
-    struct gdt_ptr gdtr = { sizeof(gdt) - 1, (uint64_t)gdt };
+    cpu->tss.iopb_offset = sizeof(cpu->tss);
+
+    gdt_set_tss(cpu->gdt, (uint64_t)&cpu->tss, sizeof(cpu->tss) - 1);
+
+    struct gdt_ptr gdtr = { sizeof(cpu->gdt) - 1, (uint64_t)cpu->gdt };
 
     __asm__ volatile (
         "lgdt %0\n"
@@ -95,15 +91,25 @@ void gdt_init() {
         "ltr %%ax\n"
         : : "m"(gdtr) : "rax", "memory"
     );
+
+    cpu_set_current(cpu);
+}
+
+void gdt_init() {
+    bsp_cpu.id = 0;
+    bsp_cpu.lapic_id = responses.mp->bsp_lapic_id;
+    
+    gdt_init_cpu(&bsp_cpu);
+    tss_set_ist(IST_DF, (uint64_t)df_stack + DF_STACK_SIZE);
 }
 
 void tss_set_kernel_stack(uint64_t stack_top) {
-    tss.rsp0 = stack_top;
+    this_cpu()->tss.rsp0 = stack_top;
 }
 
 void tss_set_ist(int ist, uint64_t stack_top) {
     if (ist < 1 || ist > 7)
         return;
     
-    tss.ist[ist - 1] = stack_top;
+    this_cpu()->tss.ist[ist - 1] = stack_top;
 }

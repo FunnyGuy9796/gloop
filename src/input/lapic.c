@@ -19,21 +19,13 @@ uint32_t lapic_read(uint32_t reg) {
     return lapic[reg / 4];
 }
 
-int lapic_init() {
+int lapic_init_cpu() {
     uint64_t base = rdmsr(MSR_APIC_BASE);
 
     if (base & (1ULL << 10))
         return 1;
 
-    uint64_t phys = base & PTE_ADDR;
-    uint64_t virt = phys + responses.hhdm->offset;
-
-    paging_map_page(kernel_pml4, virt, phys, PTE_WRITE | PTE_NX | PTE_PCD | PTE_PWT);
-
-    lapic = (volatile uint32_t *)virt;
-    base |= (1ULL << 11);
-
-    wrmsr(MSR_APIC_BASE, base);
+    wrmsr(MSR_APIC_BASE, base | (1ULL << 11));
 
     lapic_write(LAPIC_TPR, 0);
     lapic_write(LAPIC_LINT0, 1 << 16);
@@ -46,6 +38,22 @@ int lapic_init() {
     lapic_write(LAPIC_LVT_ERROR, 1 << 16);
 
     return 0;
+}
+
+int lapic_init() {
+    uint64_t phys = rdmsr(MSR_APIC_BASE) & PTE_ADDR;
+    uint64_t virt = phys + responses.hhdm->offset;
+
+    paging_map_page(kernel_pml4, virt, phys, PTE_WRITE | PTE_NX | PTE_PCD | PTE_PWT);
+
+    lapic = (volatile uint32_t *)virt;
+
+    return lapic_init_cpu();
+}
+
+void lapic_stop_others() {
+    if (lapic)
+        lapic_write(0x300, 0xc4400);
 }
 
 void lapic_eoi() {
@@ -95,4 +103,12 @@ static void ioapic_write(uint8_t reg, uint32_t val) {
 void ioapic_route(uint32_t pin, uint8_t vector, uint8_t apic_id) {
     ioapic_write(0x11 + 2 * pin, (uint32_t)apic_id << 24);
     ioapic_write(0x10 + 2 * pin, vector);
+}
+
+void lapic_send_ipi(uint8_t apic_id, uint8_t vector) {
+    while (lapic_read(0x300) & (1 << 12))
+        __asm__ volatile ("pause");
+
+    lapic_write(0x310, (uint32_t)apic_id << 24);
+    lapic_write(0x300, vector);
 }

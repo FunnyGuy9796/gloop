@@ -1,6 +1,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "kheap.h"
+#include "../input/idt.h"
 #include "../multi/spinlock.h"
 #include "paging.h"
 #include "vmm.h"
@@ -117,6 +118,8 @@ void *kmalloc(size_t size) {
     
     size = ALIGN_UP(size, KHEAP_ALIGN);
 
+    uint64_t irq = irq_save();
+
     spin_lock(&lock);
 
     struct kblock *blk = head;
@@ -134,6 +137,7 @@ void *kmalloc(size_t size) {
     }
 
     spin_unlock(&lock);
+    irq_restore(irq);
 
     return blk ? (void *)(blk + 1) : NULL;
 }
@@ -141,6 +145,8 @@ void *kmalloc(size_t size) {
 void kfree(void *addr) {
     if (!addr)
         return;
+    
+    uint64_t irq = irq_save();
     
     spin_lock(&lock);
 
@@ -165,4 +171,5 @@ void kfree(void *addr) {
     }
 
     spin_unlock(&lock);
+    irq_restore(irq);
 }

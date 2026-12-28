@@ -8,14 +8,14 @@ ISO_ROOT := iso_root
 OVMF := /usr/share/ovmf/x64/OVMF.4m.fd
 
 QEMU := qemu-system-x86_64
-QEMUFLAGS := -M q35 -m 2G -serial stdio
+QEMUFLAGS := -M q35 -m 2G -serial stdio -smp 4
 
 CC := /opt/x86_64-cross/bin/x86_64-elf-gcc
 LD := /opt/x86_64-cross/bin/x86_64-elf-ld
 
 OS_CC := /home/christopher/gloop/toolchain/bin/x86_64-gloop-gcc
 
-SRC_DIR   := src
+SRC_DIR := src
 BUILD_DIR := build
 SYSROOT := $(CURDIR)/sysroot
 

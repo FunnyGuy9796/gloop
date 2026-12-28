@@ -7,10 +7,11 @@
 static uint64_t next_slot = KSTACK_REGION_BASE;
 
 int kstack_alloc(struct kstack *out, uint64_t owner) {
-    if (next_slot + KSTACK_SLOT_SIZE > KSTACK_REGION_END)
-        return 1;
+    uint64_t slot = __atomic_fetch_add(&next_slot, KSTACK_SLOT_SIZE, __ATOMIC_RELAXED);
 
-    uint64_t slot = next_slot;
+    if (slot + KSTACK_SLOT_SIZE > KSTACK_REGION_END)
+        return 1;
+    
     uint64_t stack = slot + PAGE_SIZE;
 
     for (uint64_t i = 0; i < KSTACK_PAGES; i++) {
@@ -27,7 +28,11 @@ int kstack_alloc(struct kstack *out, uint64_t owner) {
             return 1;
         }
 
-        paging_map_page(kernel_pml4, stack + i * PAGE_SIZE, phys, PTE_WRITE | PTE_NX);
+        if (paging_map_page(kernel_pml4, stack + i * PAGE_SIZE, phys, PTE_WRITE | PTE_NX) != 0) {
+            pmm_free(phys);
+
+            return 1;
+        }
     }
 
     next_slot += KSTACK_SLOT_SIZE;

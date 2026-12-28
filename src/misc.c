@@ -109,6 +109,7 @@ char *strchr(const char *s, int c) {
 }
 
 void panic(const char *msg) {
+    panic_begin();
     serial_write("\nKERNEL PANIC: ");
     serial_write(msg);
     serial_write("\n");

@@ -40,10 +40,12 @@ static inline void wrmsr(uint32_t msr, uint64_t value) {
 void lapic_write(uint32_t reg, uint32_t v);
 uint32_t lapic_read(uint32_t reg);
 int lapic_init();
+void lapic_stop_others();
 void lapic_eoi();
 void lapic_timer_calibrate();
 void lapic_timer_start(uint8_t vector, uint32_t hz);
 void ioapic_init(uint64_t phys);
 void ioapic_route(uint32_t pin, uint8_t vector, uint8_t apic_id);
+void lapic_send_ipi(uint8_t apic_id, uint8_t vector);
 
 #endif

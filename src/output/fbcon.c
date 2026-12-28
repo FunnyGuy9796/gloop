@@ -2,6 +2,8 @@
 #include "fbcon.h"
 #include "psf.h"
 #include "../memory/kheap.h"
+#include "../input/idt.h"
+#include "../multi/spinlock.h"
 #include "../responses.h"
 #include "../misc.h"
 
@@ -12,6 +14,7 @@ static int num_cols = 0;
 static int num_rows = 0;
 static uint8_t *con_buf;
 static bool graphics;
+static spinlock_t con_lock;
 
 static inline bool is_printable(unsigned char c) {
     return c >= 0x20 && c <= 0x7e;
@@ -71,21 +74,7 @@ static void tab() {
         draw_and_advance(' ');
 }
 
-void fbcon_init() {
-    uint64_t fb_width = responses.fb->framebuffers[0]->width;
-    uint64_t fb_height = responses.fb->framebuffers[0]->height;
-
-    num_cols = fb_width / font->width;
-    num_rows = fb_height / font->height;
-    con_buf = kmalloc(num_cols * num_rows);
-
-    if (!con_buf)
-        panic("fbcon: out of memory");
-    
-    memset(con_buf, ' ', num_cols * num_rows);
-}
-
-void fbcon_put(char a) {
+static void put_locked(char a) {
     switch (a) {
         case '\n': {
             newline();
@@ -118,22 +107,65 @@ void fbcon_put(char a) {
     }
 }
 
+void fbcon_init() {
+    uint64_t fb_width = responses.fb->framebuffers[0]->width;
+    uint64_t fb_height = responses.fb->framebuffers[0]->height;
+
+    num_cols = fb_width / font->width;
+    num_rows = fb_height / font->height;
+    con_buf = kmalloc(num_cols * num_rows);
+
+    if (!con_buf)
+        panic("fbcon: out of memory");
+    
+    memset(con_buf, ' ', num_cols * num_rows);
+}
+
+void fbcon_put(char a) {
+    uint64_t irq = irq_save();
+
+    spin_lock(&con_lock);
+
+    put_locked(a);
+
+    spin_unlock(&con_lock);
+    irq_restore(irq);
+}
+
 void fbcon_write(const char *str) {
+    uint64_t irq = irq_save();
+
+    spin_lock(&con_lock);
+
     while (*str)
-        fbcon_put(*str++);
+        put_locked(*str++);
+    
+    spin_unlock(&con_lock);
+    irq_restore(irq);
 }
 
 void fbcon_set_graphics(bool on) {
+    uint64_t irq = irq_save();
+
+    spin_lock(&con_lock);
+
     graphics = on;
 
     struct limine_framebuffer *fb = responses.fb->framebuffers[0];
 
     memset(fb->address, 0, fb->pitch * fb->height);
 
-    if (on)
+    if (on) {
+        spin_unlock(&con_lock);
+        irq_restore(irq);
+
         return;
+    }
 
     for (int r = 0; r < num_rows; r++)
         for (int c = 0; c < num_cols; c++)
             psf2_draw_char(con_buf[r * num_cols + c], c * font->width, r * font->height);
+    
+    spin_unlock(&con_lock);
+    irq_restore(irq);
 }

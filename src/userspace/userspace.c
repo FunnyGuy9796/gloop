@@ -6,6 +6,7 @@
 #include "../input/lapic.h"
 #include "../output/serial.h"
 #include "../multi/threads.h"
+#include "../multi/tlb.h"
 #include "../memory/pmm.h"
 #include "../memory/paging.h"
 #include "../memory/vmm.h"
@@ -36,27 +37,45 @@ struct spawn_args {
     char strings[SPAWN_STR_BYTES];
 };
 
-uint64_t syscall_kernel_rsp;
-uint64_t syscall_user_rsp;
-
 extern void syscall_entry();
 
 int copy_from_user(void *dst, const void *usrc, uint64_t len) {
-    if (!paging_user_range_ok(curr_thread->owner->pml4_phys, (uint64_t)usrc, len, 0))
-        return -1;
+    uint64_t irq = irq_save();
+    struct process *p = current_thread()->owner;
 
-    memcpy(dst, usrc, len);
+    spin_lock(&p->as_lock);
+    
+    int ret = -1;
 
-    return 0;
+    if (paging_user_range_ok(p->pml4_phys, (uint64_t)usrc, len, 0)) {
+        memcpy(dst, usrc, len);
+
+        ret = 0;
+    }
+
+    spin_unlock(&p->as_lock);
+    irq_restore(irq);
+
+    return ret;
 }
 
 int copy_to_user(void *udst, const void *src, uint64_t len) {
-    if (!paging_user_range_ok(curr_thread->owner->pml4_phys, (uint64_t)udst, len, 1))
-        return -1;
+    uint64_t irq = irq_save();
+    struct process *p = current_thread()->owner;
+    int ret = -1;
 
-    memcpy(udst, src, len);
+    spin_lock(&p->as_lock);
 
-    return 0;
+    if (paging_user_range_ok(p->pml4_phys, (uint64_t)udst, len, 1)) {
+        memcpy(udst, src, len);
+        
+        ret = 0;
+    }
+
+    spin_unlock(&p->as_lock);
+    irq_restore(irq);
+
+    return ret;
 }
 
 static long copy_string_from_user(char *dst, const char *usrc, size_t max) {
@@ -104,7 +123,7 @@ static struct file *fd_get(int fd) {
     if (fd < 0 || fd >= MAX_FDS)
         return NULL;
 
-    struct process *p = curr_thread->owner;
+    struct process *p = current_thread()->owner;
 
     spin_lock(&p->fds_lock);
 
@@ -118,55 +137,66 @@ static struct file *fd_get(int fd) {
     return f;
 }
 
-static void user_unmap_page(struct process *p, uint64_t va) {
-    uint64_t phys = paging_unmap_user(p->pml4_phys, va);
+static void user_unmap_range(struct process *p, uint64_t va, uint64_t len) {
+    for (uint64_t off = 0; off < len;) {
+        uint64_t phys[64];
+        size_t n = 0;
 
-    if (phys)
-        pmm_free(phys);
+        uint64_t irq = irq_save();
+
+        spin_lock(&p->as_lock);
+
+        for (int i = 0; i < 64 && off < len; i++, off += PAGE_SIZE) {
+            uint64_t pa = paging_unmap_user(p->pml4_phys, va + off);
+
+            if (pa)
+                phys[n++] = pa;
+        }
+
+        spin_unlock(&p->as_lock);
+        irq_restore(irq);
+
+        tlb_shootdown();
+
+        while (n)
+            pmm_free(phys[--n]);
+    }
 }
 
 static int64_t sys_vm_map(uint64_t len, int prot) {
-    struct process *p = curr_thread->owner;
-
+    struct process *p = current_thread()->owner;
+ 
     if (len == 0 || len > (1ULL << 40))
         return -EINVAL;
-
+ 
     len = (len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
-
-    uint64_t flags = irq_save();
-
-    if (len > MMAP_END - p->mmap_next) {
-        irq_restore(flags);
-
-        return -ENOMEM;
-    }
-
-    uint64_t base = p->mmap_next;
-
-    p->mmap_next += len;
-
-    irq_restore(flags);
-
+ 
+    uint64_t base = __atomic_load_n(&p->mmap_next, __ATOMIC_RELAXED);
+ 
+    do {
+        if (len > MMAP_END - base)
+            return -ENOMEM;
+    } while (!__atomic_compare_exchange_n(&p->mmap_next, &base, base + len, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+ 
     if (prot == PROT_NONE)
         return base;
-
+ 
     uint64_t pte = PTE_USER;
-
+ 
     if (prot & PROT_WRITE)
         pte |= PTE_WRITE;
-
+ 
     if (!(prot & PROT_EXEC))
         pte |= PTE_NX;
-
+ 
     for (uint64_t off = 0; off < len; off += PAGE_SIZE) {
         if (thread_map_user_frame(p, base + off, NULL, 0, pte) != 0) {
-            for (uint64_t u = 0; u < off; u += PAGE_SIZE)
-                user_unmap_page(p, base + u);
-
+            user_unmap_range(p, base, off);
+ 
             return -ENOMEM;
         }
     }
-
+ 
     return base;
 }
 
@@ -179,7 +209,7 @@ static int64_t sys_mmap_file(uint64_t len, int prot, int flags, int fd, int64_t 
     if (!f)
         return -EBADF;
 
-    struct process *p = curr_thread->owner;
+    struct process *p = current_thread()->owner;
     struct vnode *vn = f->vnode;
     uint64_t mask = PAGE_SIZE - 1;
     uint64_t size = (vn->size + mask) & ~mask;
@@ -220,8 +250,7 @@ static int64_t sys_mmap_file(uint64_t len, int prot, int flags, int fd, int64_t 
             err = -ENOMEM;
 
         if (err) {
-            for (uint64_t u = 0; u < i; u += PAGE_SIZE)
-                user_unmap_page(p, ret + u);
+            user_unmap_range(p, ret, i);
 
             ret = err;
 
@@ -254,7 +283,7 @@ static int64_t sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd
 }
 
 static int64_t sys_munmap(uint64_t addr, uint64_t len) {
-    struct process *p = curr_thread->owner;
+    struct process *p = current_thread()->owner;
 
     if (len == 0 || (addr & (PAGE_SIZE - 1)))
         return -EINVAL;
@@ -264,14 +293,13 @@ static int64_t sys_munmap(uint64_t addr, uint64_t len) {
     if (addr < MMAP_BASE || addr > p->mmap_next || len > p->mmap_next - addr)
         return -EINVAL;
 
-    for (uint64_t off = 0; off < len; off += PAGE_SIZE)
-        user_unmap_page(p, addr + off);
+    user_unmap_range(p, addr, len);
 
     return 0;
 }
 
 static int64_t sys_thread_create(uint64_t entry, uint64_t arg, uint64_t stack_top, uint64_t tls) {
-    struct process *p = curr_thread->owner;
+    struct process *p = current_thread()->owner;
 
     if (!entry || !paging_user_range_ok(p->pml4_phys, entry, 1, 0))
         return -EINVAL;
@@ -311,7 +339,7 @@ static int64_t sys_spawn(const char *upath, char *const *uargv, char *const *uen
         goto out;
     }
 
-    struct process *curr = curr_thread->owner;
+    struct process *curr = current_thread()->owner;
 
     spin_lock(&curr->fds_lock);
     strcpy(cwd, curr->cwd);
@@ -344,9 +372,10 @@ static int64_t sys_spawn(const char *upath, char *const *uargv, char *const *uen
         goto out;
     }
 
-    struct process *proc = proc_create(img, size, resolved, args->argv, args->envp, &err);
+    uint64_t pid = 0;
+    struct process *proc = proc_create(img, size, resolved, args->argv, args->envp, &err, &pid);
 
-    ret = proc ? (int64_t)proc->pid : err;
+    ret = proc ? (int64_t)pid : (err ? err : -ENOMEM);
 
 out:
     if (img)
@@ -361,12 +390,12 @@ static int64_t sys_set_fs_base(uint64_t addr) {
     if (addr >= USER_SPACE_END)
         return -EINVAL;
 
-    uint64_t flags = irq_save();
+    uint64_t irq = irq_save();
 
-    curr_thread->user_fs = addr;
+    current_thread()->user_fs = addr;
 
     wrmsr(MSR_FS_BASE, addr);
-    irq_restore(flags);
+    irq_restore(irq);
 
     return 0;
 }
@@ -378,7 +407,7 @@ static int64_t sys_open(const char *upath, uint32_t flags) {
     if (n < 0)
         return n == -E2BIG ? -ENAMETOOLONG : n;
     
-    struct process *proc = curr_thread->owner;
+    struct process *proc = current_thread()->owner;
 
     spin_lock(&proc->fds_lock);
     strcpy(cwd, proc->cwd);
@@ -396,7 +425,7 @@ static int64_t sys_open(const char *upath, uint32_t flags) {
     if (err)
         return err;
 
-    struct process *p = curr_thread->owner;
+    struct process *p = current_thread()->owner;
     int64_t fd = -EMFILE;
 
     spin_lock(&p->fds_lock);
@@ -437,6 +466,11 @@ static int64_t sys_write(int fd, const void *buf, size_t count) {
     else if (copy_from_user(tmp, buf, count))
         ret = -EFAULT;
     else {
+        bool regular = vn->type == V_FILE;
+
+        if (regular)
+            spin_lock(&f->lock);
+            
         if (f->flags & O_APPEND)
             f->offset = vn->size;
 
@@ -444,6 +478,9 @@ static int64_t sys_write(int fd, const void *buf, size_t count) {
 
         if (ret > 0)
             f->offset += ret;
+        
+        if (regular)
+            spin_unlock(&f->lock);
     }
 
     file_put(f);
@@ -468,14 +505,21 @@ static int64_t sys_read(int fd, void *buf, size_t count) {
     if ((f->flags & O_ACCMODE) == O_WRONLY || !vn->ops->read)
         ret = -EBADF;
     else {
+        bool regular = vn->type == V_FILE;
+
+        if (regular)
+            spin_lock(&f->lock);
+
         ret = vn->ops->read(vn, tmp, count, f->offset);
 
-        if (ret > 0) {
-            if (copy_to_user(buf, tmp, ret))
-                ret = -EFAULT;
-            else
-                f->offset += ret;
-        }
+        if (ret > 0)
+            f->offset += ret;
+        
+        if (regular)
+            spin_unlock(&f->lock);
+
+        if (ret > 0 && copy_to_user(buf, tmp, ret))
+            ret = -EFAULT;
     }
 
     file_put(f);
@@ -500,7 +544,7 @@ static int64_t sys_close(int fd) {
     if (fd < 0 || fd >= MAX_FDS)
         return -EBADF;
     
-    struct process *proc = curr_thread->owner;
+    struct process *proc = current_thread()->owner;
 
     spin_lock(&proc->fds_lock);
 
@@ -538,7 +582,7 @@ static int64_t sys_stat(const char *upath, struct kstat *ust) {
     if (n < 0)
         return n == -E2BIG ? -ENAMETOOLONG : n;
     
-    struct process *proc = curr_thread->owner;
+    struct process *proc = current_thread()->owner;
 
     spin_lock(&proc->fds_lock);
     strcpy(cwd, proc->cwd);
@@ -595,7 +639,7 @@ static int64_t sys_chdir(const char *upath) {
     if (path[0] == '\0')
         return -ENOENT;
     
-    struct process *proc = curr_thread->owner;
+    struct process *proc = current_thread()->owner;
 
     spin_lock(&proc->fds_lock);
     strcpy(cwd, proc->cwd);
@@ -627,7 +671,7 @@ static int64_t sys_chdir(const char *upath) {
 
 static int64_t sys_getcwd(char *ubuf, size_t size) {
     char cwd[PATH_LEN];
-    struct process *proc = curr_thread->owner;
+    struct process *proc = current_thread()->owner;
 
     spin_lock(&proc->fds_lock);
     strcpy(cwd, proc->cwd);
@@ -658,9 +702,16 @@ static int64_t sys_readdir(int fd, struct kdirent *uent) {
 
         memset(&d, 0, sizeof(d));
 
+        spin_lock(&f->lock);
+
         uint64_t cookie = f->offset;
 
         ret = vn->ops->readdir(vn, &cookie, &d);
+
+        if (ret == 1)
+            f->offset = cookie;
+        
+        spin_unlock(&f->lock);
 
         if (ret == 1) {
             struct kdirent k = { .ino = d.ino, .type = d.type };
@@ -670,8 +721,6 @@ static int64_t sys_readdir(int fd, struct kdirent *uent) {
 
             if (copy_to_user(uent, &k, sizeof(k)))
                 ret = -EFAULT;
-            else
-                f->offset = cookie;
         }
     }
 
@@ -687,10 +736,10 @@ void syscall_init() {
     wrmsr(MSR_SFMASK, (1 << 9) | (1 << 10) | (1 << 8));
 }
 
-uint64_t syscall_dispatch(struct syscall_frame *f) {
+static uint64_t syscall_handle(struct syscall_frame *f) {
     switch (f->rax) {
         case SYS_EXIT: {
-            proc_kill(curr_thread->owner, (int)f->rdi);
+            proc_kill(current_thread()->owner, (int)f->rdi);
             thread_exit();
             
             __builtin_unreachable();
@@ -763,7 +812,7 @@ uint64_t syscall_dispatch(struct syscall_frame *f) {
             int clock_id = (int)f->rdi;
 
             if (clock_id == CLOCK_PROCESS_CPUTIME)
-                return curr_thread->owner->cpu_ns + (tsc_ns() - curr_thread->run_start_ns);
+                return current_thread()->owner->cpu_ns + (tsc_ns() - current_thread()->run_start_ns);
 
             return (uint64_t)time_get_ns((int)f->rdi);
         }
@@ -774,4 +823,12 @@ uint64_t syscall_dispatch(struct syscall_frame *f) {
             return (uint64_t)-1;
         }
     }
+}
+
+uint64_t syscall_dispatch(struct syscall_frame *f) {
+    uint64_t ret = syscall_handle(f);
+ 
+    thread_check_kill();
+ 
+    return ret;
 }

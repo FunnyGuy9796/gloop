@@ -17,6 +17,8 @@
 #include "input/lapic.h"
 #include "multi/kstack.h"
 #include "multi/threads.h"
+#include "multi/smp.h"
+#include "multi/tlb.h"
 #include "userspace/userspace.h"
 #include "fs/vfs.h"
 #include "fs/tarfs.h"
@@ -61,6 +63,12 @@ static volatile struct limine_module_request mods_request = {
     .revision = 0
 };
 
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_mp_request mp_request = {
+    .id = LIMINE_MP_REQUEST_ID,
+    .revision = 0
+};
+
 __attribute__((used, section(".limine_requests_start")))
 static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_MARKER;
 
@@ -99,7 +107,10 @@ void kinit() {
     if (mmap_request.response == NULL || exec_addr_request.response == NULL)
         goto end;
     
-    if (mods_request.response == NULL || mods_request.response->module_count == 0)
+    if (mods_request.response == NULL || mods_request.response->module_count < 1)
+        goto end;
+    
+    if (mp_request.response == NULL || mp_request.response->cpu_count < 1)
         goto end;
     
     responses.hhdm = hhdm_request.response;
@@ -107,6 +118,7 @@ void kinit() {
     responses.mmap = mmap_request.response;
     responses.exec_addr = exec_addr_request.response;
     responses.mods = mods_request.response;
+    responses.mp = mp_request.response;
     
     serial_init();
     serial_write("\033[2J\033[H");
@@ -148,21 +160,28 @@ end:
 static void timer_tick(struct interrupt_frame *f) {
     (void)f;
     
-    ticks++;
+    uint64_t flags = sched_lock();
+    struct cpu *cpu = this_cpu();
 
-    for (struct thread *t = sleepq.head, *nx; t; t = nx) {
-        nx = t->next;
+    if (cpu->id == 0) {
+        ticks++;
 
-        if (ticks >= t->wake_tick) {
-            sleepq_remove(t);
-            runq_push(t);
+        for (struct thread *t = sleepq.head, *nx; t; t = nx) {
+            nx = t->next;
+
+            if (ticks >= t->wake_tick) {
+                sleepq_remove(t);
+                runq_push(t);
+            }
         }
     }
+    
+    struct thread *curr = cpu->curr_thread;
 
-    if (curr_thread != idle_thread && --curr_thread->timeslice == 0)
+    if (curr = cpu->idle_thread ? runq_check() : --curr->timeslice == 0)
         schedule();
-    else if (curr_thread == idle_thread && runq_check())
-        schedule();
+
+    sched_unlock(flags);
 }
 
 static void kmain() {
@@ -218,7 +237,7 @@ static void kmain() {
     
     char *argv[] = { "init", "-v", NULL };
     char *envp[] = { "PATH=0:/bin", "HOME=2:/", NULL };
-    struct process *ip = proc_create(init, size, "0:/bin/init", argv, envp, NULL);
+    struct process *ip = proc_create(init, size, "0:/bin/init", argv, envp, NULL, NULL);
 
     if (!ip)
         panic("failed to create init process");
@@ -227,6 +246,10 @@ static void kmain() {
 
     init_pid = ip->pid;
     init_proc = ip;
+
+    tlb_init();
+    tlb_cpu_ready();
+    smp_init();
 
     __asm__ volatile ("sti");
 

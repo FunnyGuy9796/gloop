@@ -47,7 +47,7 @@ static void erase_one() {
         out("\b \b");
 }
 
-void tty_input(char c) {
+static void locked_input(char c) {
     bool canon = tty.termios.c_lflag & ICANON;
 
     if (canon) {
@@ -101,6 +101,15 @@ void tty_input(char c) {
     waitq_wake_all(&tty.readers);
 }
 
+void tty_input(char c) {
+    uint64_t irq = irq_save();
+
+    spin_lock(&tty.lock);
+    locked_input(c);
+    spin_unlock(&tty.lock);
+    irq_restore(irq);
+}
+
 ssize_t tty_read(void *ctx, void *buf, size_t len, uint64_t off) {
     (void)ctx; (void)off;
     char *dst = buf;
@@ -109,16 +118,24 @@ ssize_t tty_read(void *ctx, void *buf, size_t len, uint64_t off) {
     if (!len)
         return 0;
 
-    uint64_t irq = irq_save();
+    uint64_t flags;
 
-    while (tty.head == tty.tail) {
+    for (;;) {
+        flags = sched_lock();
+
+        spin_lock(&tty.lock);
+
+        if (tty.head != tty.tail)
+            break;
+
+        spin_unlock(&tty.lock);
+
         int rc = waitq_sleep(&tty.readers);
 
-        if (rc) {
-            irq_restore(irq);
+        sched_unlock(flags);
 
+        if (rc)
             return rc;
-        }
     }
 
     bool canon = tty.termios.c_lflag & ICANON;
@@ -137,7 +154,8 @@ ssize_t tty_read(void *ctx, void *buf, size_t len, uint64_t off) {
             break;
     }
 
-    irq_restore(irq);
+    spin_unlock(&tty.lock);
+    sched_unlock(flags);
 
     return n;
 }
@@ -167,8 +185,18 @@ int tty_ioctl(void *ctx, unsigned long req, void *arg) {
     struct termios new;
 
     switch (req) {
-        case TCGETS:
-            return copy_to_user(arg, &tty.termios, sizeof new) ? -EFAULT : 0;
+        case TCGETS: {
+            uint64_t irq = irq_save();
+
+            spin_lock(&tty.lock);
+
+            new = tty.termios;
+            
+            spin_unlock(&tty.lock);
+            irq_restore(irq);
+
+            return copy_to_user(arg, &new, sizeof new) ? -EFAULT : 0;
+        }
 
         case TCSETS:
         case TCSETSW:
@@ -199,7 +227,7 @@ int tty_ioctl(void *ctx, unsigned long req, void *arg) {
             if (mode != KD_GRAPHICS && mode != KD_TEXT)
                 return -EINVAL;
 
-            graphics_owner = mode == KD_GRAPHICS ? curr_thread->owner : NULL;
+            graphics_owner = mode == KD_GRAPHICS ? current_thread()->owner : NULL;
             
             fbcon_set_graphics(mode == KD_GRAPHICS);
 

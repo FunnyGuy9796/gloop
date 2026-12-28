@@ -3,10 +3,12 @@
 .text
 
 syscall_entry:
-    movq %rsp, syscall_user_rsp(%rip)
-    movq syscall_kernel_rsp(%rip), %rsp
+    swapgs
+    
+    movq %rsp, %gs:16
+    movq %gs:8, %rsp
 
-    pushq syscall_user_rsp(%rip)
+    pushq %gs:16
     pushq %r11
     pushq %rcx
 
@@ -34,4 +36,6 @@ syscall_entry:
     popq %r11
     popq %rsp
 
+    swapgs
+    
     sysretq

@@ -1,6 +1,8 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "paging.h"
+#include "../input/idt.h"
+#include "../multi/spinlock.h"
 #include "../responses.h"
 #include "pmm.h"
 #include "vmm.h"
@@ -12,6 +14,8 @@ extern char __data_start[], __data_end[];
 
 uint64_t *kernel_pml4 = NULL;
 uint64_t kernel_pml4_phys = 0;
+
+static spinlock_t lock;
 
 static uint64_t *table_virt(uint64_t phys) {
     return (uint64_t *)(phys + responses.hhdm->offset);
@@ -192,7 +196,7 @@ void paging_pml4_kernel(uint64_t *pml4, uint64_t owner) {
     }
 }
 
-int paging_map_page(uint64_t *pml4, uint64_t virt, uint64_t phys, uint64_t flags) {
+int map_page_locked(uint64_t *pml4, uint64_t virt, uint64_t phys, uint64_t flags) {
     size_t i1 = (virt >> 12) & 0x1ff;
     uint64_t *pdpt = next_level(pml4, (virt >> 39) & 0x1ff, flags);
 
@@ -214,6 +218,19 @@ int paging_map_page(uint64_t *pml4, uint64_t virt, uint64_t phys, uint64_t flags
     __asm__ volatile ("invlpg (%0)" :: "r"(virt) : "memory");
 
     return 0;
+}
+
+int paging_map_page(uint64_t *pml4, uint64_t virt, uint64_t phys, uint64_t flags) {
+    uint64_t irq = irq_save();
+
+    spin_lock(&lock);
+
+    int ret = map_page_locked(pml4, virt, phys, flags);
+
+    spin_unlock(&lock);
+    irq_restore(irq);
+
+    return ret;
 }
 
 uint64_t paging_translate(uint64_t *pml4, uint64_t virt) {
@@ -246,7 +263,7 @@ uint64_t paging_translate(uint64_t *pml4, uint64_t virt) {
     return (e & PTE_ADDR) | (virt & (SIZE_4K - 1));
 }
 
-uint64_t paging_unmap_page(uint64_t *pml4, uint64_t virt) {
+uint64_t unmap_page_locked(uint64_t *pml4, uint64_t virt) {
     uint64_t *pte = walk_leaf(pml4, virt);
 
     if (!pte)
@@ -259,6 +276,19 @@ uint64_t paging_unmap_page(uint64_t *pml4, uint64_t virt) {
     __asm__ volatile ("invlpg (%0)" :: "r"(virt) : "memory");
 
     return (entry & PTE_DEVICE) ? 0 : entry & PTE_ADDR;
+}
+
+uint64_t paging_unmap_page(uint64_t *pml4, uint64_t virt) {
+    uint64_t irq = irq_save();
+
+    spin_lock(&lock);
+
+    uint64_t phys = unmap_page_locked(pml4, virt);
+
+    spin_unlock(&lock);
+    irq_restore(irq);
+
+    return phys;
 }
 
 void paging_map_hhdm_range(uint64_t *pml4, uint64_t base, uint64_t length, uint64_t flags) {

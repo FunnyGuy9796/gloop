@@ -3,6 +3,7 @@
 #include "lapic.h"
 #include "../output/serial.h"
 #include "../multi/threads.h"
+#include "../memory/gdt.h"
 #include "../misc.h"
 
 struct idt_entry {
@@ -130,9 +131,10 @@ void exception_handler(struct interrupt_frame *f) {
     if (from_user(f)) {
         serial_write("[E] user fault...\n");
         dump(f);
-        proc_kill(curr_thread->owner, -(int)f->vector);
+        proc_kill(current_thread()->owner, -(int)f->vector);
     }
 
+    panic_begin();
     dump(f);
 
     if (f->vector == 8)
@@ -146,6 +148,10 @@ void irq_register(uint8_t vec, irq_handler_t h) {
 }
 
 void interrupt_handler(struct interrupt_frame *f) {
+    if (f->vector == 2 && is_panic())
+        for (;;)
+            __asm__ volatile ("cli; hlt");
+
     if (f->vector < 32) {
         exception_handler(f);
 
@@ -159,4 +165,7 @@ void interrupt_handler(struct interrupt_frame *f) {
     
     if (irq_handlers[f->vector])
         irq_handlers[f->vector](f);
+    
+    if (from_user(f))
+        thread_check_kill();
 }

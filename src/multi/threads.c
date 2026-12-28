@@ -2,7 +2,6 @@
 #include "threads.h"
 #include "../output/serial.h"
 #include "../output/fbcon.h"
-#include "../memory/gdt.h"
 #include "../memory/pmm.h"
 #include "../memory/paging.h"
 #include "../memory/kheap.h"
@@ -21,8 +20,6 @@
 extern void switch_context(uint64_t *old_rsp, uint64_t new_rsp);
 extern void thread_trampoline();
 
-struct thread *curr_thread = NULL;
-struct thread *idle_thread = NULL;
 struct runq sleepq;
 struct process kernel_proc;
 uint64_t init_pid;
@@ -33,6 +30,7 @@ static struct runq runq;
 static struct thread boot_thread;
 static struct thread *dead_list;
 static uint16_t next_pid = 1;
+static spinlock_t lock;
 
 static inline void *fpu_area(struct thread *t) {
     return (void *)(((uintptr_t)t->fpu_raw + 15) & ~(uintptr_t)15);
@@ -57,6 +55,7 @@ static struct thread *thread_alloc(void (*entry)(void *), void *arg, const char 
     }
 
     uint64_t *sp = (uint64_t *)t->stack.top;    // must be 16-byte aligned
+
     *--sp = (uint64_t)thread_trampoline;        // consumed by `ret`
     *--sp = 0;                                  // rbp
     *--sp = 0;                                  // rbx
@@ -73,16 +72,32 @@ static struct thread *thread_alloc(void (*entry)(void *), void *arg, const char 
 
     strcpy(t->name, name);
 
-    uint64_t flags = irq_save();
+    return t;
+}
 
-    t->tid = next_tid++;
+static int64_t thread_publish(struct thread *t) {
+    struct process *owner = t->owner;
+    uint64_t flags = sched_lock();
+
+    if (owner != &kernel_proc && (owner->state != PROC_ALIVE || owner->nthreads >= MAX_THREADS)) {
+        sched_unlock(flags);
+        kstack_free(&t->stack);
+        kfree(t);
+
+        return -EAGAIN;
+    }
+
+    int64_t tid = next_tid++;
+
+    t->tid = tid;
     t->proc_next = owner->threads;
     owner->threads = t;
     owner->nthreads++;
 
-    irq_restore(flags);
+    runq_push(t);
+    sched_unlock(flags);
 
-    return t;
+    return tid;
 }
 
 static void proc_unlink_thread(struct thread *t) {
@@ -140,13 +155,13 @@ static void proc_destroy(struct process *p) {
     
     p->pml4_phys = 0;
 
-    uint64_t flags = irq_save();
+    uint64_t flags = sched_lock();
 
     reparent_children(p);
 
     if (p->parent == &kernel_proc) {
         child_unlink(p);
-        irq_restore(flags);
+        sched_unlock(flags);
         kfree(p);
 
         return;
@@ -155,15 +170,37 @@ static void proc_destroy(struct process *p) {
     p->state = PROC_ZOMBIE;
 
     wake_waiters(p->parent);
-    irq_restore(flags);
+    sched_unlock(flags);
+}
+
+uint64_t sched_lock() {
+    uint64_t irq = irq_save();
+
+    spin_lock(&lock);
+
+    return irq;
+}
+
+void sched_unlock(uint64_t irq) {
+    spin_unlock(&lock);
+    irq_restore(irq);
+}
+
+void sched_unlock_new() {
+    spin_unlock(&lock);
+}
+
+void thread_check_kill() {
+    if (__atomic_load_n(&current_thread()->owner->state, __ATOMIC_ACQUIRE) != PROC_ALIVE)
+        thread_exit();
 }
 
 void thread_exit() {
-    irq_save();
+    sched_lock();
 
-    curr_thread->state = THREAD_DEAD;
-    curr_thread->next = dead_list;
-    dead_list = curr_thread;
+    this_cpu()->curr_thread->state = THREAD_DEAD;
+    this_cpu()->curr_thread->next = dead_list;
+    dead_list = this_cpu()->curr_thread;
 
     schedule();
 
@@ -172,12 +209,12 @@ void thread_exit() {
 }
 
 void thread_reap() {
-    uint64_t flags = irq_save();
+    uint64_t flags = sched_lock();
     struct thread *list = dead_list;
 
     dead_list = NULL;
 
-    irq_restore(flags);
+    sched_unlock(flags);
 
     while (list) {
         struct thread *t = list;
@@ -185,13 +222,13 @@ void thread_reap() {
 
         list = t->next;
 
-        flags = irq_save();
+        flags = sched_lock();
 
         proc_unlink_thread(t);
 
         bool last = p != &kernel_proc && p->nthreads == 0;
 
-        irq_restore(flags);
+        sched_unlock(flags);
 
         kstack_free(&t->stack);
         kfree(t);
@@ -213,35 +250,44 @@ void scheduler_init(const struct kstack *boot_stack) {
 
     strcpy(boot_thread.name, "boot");
 
-    curr_thread = &boot_thread;
-    idle_thread = &boot_thread;
+    this_cpu()->curr_thread = &boot_thread;
+    this_cpu()->idle_thread = &boot_thread;
+}
+
+void scheduler_init_ap(struct thread *idle, const struct kstack *stack) {
+    idle->stack = *stack;
+    idle->state = THREAD_RUNNING;
+    idle->owner = &kernel_proc;
+    idle->timeslice = TIMESLICE_TICKS;
+ 
+    strcpy(idle->name, "idle");
+ 
+    this_cpu()->curr_thread = idle;
+    this_cpu()->idle_thread = idle;
 }
 
 struct thread *thread_create(void (*entry)(void *), void *arg, const char *name, struct process *owner) {
     struct thread *t = thread_alloc(entry, arg, name, owner);
 
-    if (!t)
+    if (!t || thread_publish(t) < 0)
         return NULL;
-
-    uint64_t flags = irq_save();
-
-    if (t->state == THREAD_READY)
-        runq_push(t);
-
-    irq_restore(flags);
 
     return t;
 }
 
 void thread_sleep(uint64_t ms) {
-    uint64_t flags = irq_save();
     uint64_t n = (ms * TIMER_HZ + 999) / 1000;
+    uint64_t flags = sched_lock();
+    struct thread *t = current_thread();
 
-    curr_thread->wake_tick = ticks + n;
+    if (t->owner->state == PROC_ALIVE) {
+        t->wake_tick = ticks + n;
 
-    sleepq_push(curr_thread);
-    schedule();
-    irq_restore(flags);
+        sleepq_push(t);
+        schedule();
+    }
+ 
+    sched_unlock(flags);
 }
 
 void runq_push(struct thread *t) {
@@ -265,7 +311,7 @@ struct thread *runq_pick() {
     struct thread *t = runq.head;
 
     if (!t)
-        return idle_thread;
+        return this_cpu()->idle_thread;
 
     runq.head = t->next;
 
@@ -299,9 +345,9 @@ void runq_remove(struct thread *t) {
 }
 
 void schedule() {
-    struct thread *old = curr_thread;
+    struct thread *old = this_cpu()->curr_thread;
 
-    if (old->state == THREAD_RUNNING && old != idle_thread)
+    if (old->state == THREAD_RUNNING && old != this_cpu()->idle_thread)
         runq_push(old);
     
     struct thread *next = runq_pick();
@@ -325,11 +371,11 @@ void schedule() {
     if (next->owner->pml4_phys != old->owner->pml4_phys)
         __asm__ volatile ("mov %0, %%cr3" :: "r"(next->owner->pml4_phys) : "memory");
 
-    curr_thread = next;
+    this_cpu()->curr_thread = next;
 
     tss_set_kernel_stack(next->stack.top);
 
-    syscall_kernel_rsp = next->stack.top;
+    this_cpu()->kernel_rsp = next->stack.top;
 
     if (next->user_fs != old->user_fs)
         wrmsr(MSR_FS_BASE, next->user_fs);
@@ -373,19 +419,24 @@ void sleepq_remove(struct thread *t) {
 }
 
 int waitq_sleep(struct waitq *q) {
-    curr_thread->waiting_on = q;
-    curr_thread->wake_tick = UINT64_MAX;
-
-    sleepq_push(curr_thread);
+    struct thread *t = current_thread();
+ 
+    if (t->owner->state != PROC_ALIVE)
+        return -EINTR;
+ 
+    t->waiting_on = q;
+    t->wake_tick = UINT64_MAX;
+ 
+    sleepq_push(t);
     schedule();
-
-    curr_thread->waiting_on = NULL;
-
+ 
+    t->waiting_on = NULL;
+ 
     return 0;
 }
 
 void waitq_wake_all(struct waitq *q) {
-    uint64_t flags = irq_save();
+    uint64_t flags = sched_lock();
 
     for (struct thread *t = sleepq.head, *next; t; t = next) {
         next = t->next;
@@ -398,7 +449,7 @@ void waitq_wake_all(struct waitq *q) {
         }
     }
 
-    irq_restore(flags);
+    sched_unlock(flags);
 }
 
 extern void enter_user(uint64_t rip, uint64_t rsp, uint64_t arg);
@@ -406,7 +457,7 @@ extern void enter_user(uint64_t rip, uint64_t rsp, uint64_t arg);
 static void user_entry(void *arg) {
     (void)arg;
 
-    struct process *proc = curr_thread->owner;
+    struct process *proc = current_thread()->owner;
 
     enter_user(proc->user_rip, proc->user_rsp, 0);
 }
@@ -414,7 +465,7 @@ static void user_entry(void *arg) {
 static void user_thread_entry(void *arg) {
     (void)arg;
 
-    enter_user(curr_thread->user_rip, curr_thread->user_rsp, curr_thread->user_arg);
+    enter_user(current_thread()->user_rip, current_thread()->user_rsp, current_thread()->user_arg);
 }
 
 int64_t thread_create_user(struct process *owner, uint64_t rip, uint64_t rsp, uint64_t arg, uint64_t fs) {
@@ -431,15 +482,7 @@ int64_t thread_create_user(struct process *owner, uint64_t rip, uint64_t rsp, ui
     t->user_arg = arg;
     t->user_fs  = fs;
 
-    uint64_t tid = t->tid;
-    uint64_t flags = irq_save();
-
-    if (t->state == THREAD_READY)
-        runq_push(t);
-
-    irq_restore(flags);
-
-    return tid;
+    return thread_publish(t);
 }
 
 int thread_map_user_frame(struct process *proc, uint64_t virt, const void *src, size_t n, uint64_t flags) {
@@ -612,7 +655,7 @@ static int setup_user_stack(struct process *proc, char *const argv[], char *cons
     return 0;
 }
 
-struct process *proc_create(const void *image, size_t size, const char *name, char *const argv[], char *const envp[], int *err) {
+struct process *proc_create(const void *image, size_t size, const char *name, char *const argv[], char *const envp[], int *err, uint64_t *pid_out) {
     struct process *proc = kmalloc(sizeof(*proc));
     int rc = -ENOMEM;
 
@@ -638,7 +681,7 @@ struct process *proc_create(const void *image, size_t size, const char *name, ch
     
     rc = -ENOMEM;
     
-    proc->parent = curr_thread->owner;
+    proc->parent = current_thread()->owner;
 
     if (proc->parent == &kernel_proc) {
         struct file *con;
@@ -663,23 +706,26 @@ struct process *proc_create(const void *image, size_t size, const char *name, ch
             }
         }
 
-        strcpy(proc->cwd, curr_thread->owner->cwd);
+        strcpy(proc->cwd, current_thread()->owner->cwd);
 
         spin_unlock(&proc->parent->fds_lock);
     }
 
-    uint64_t flags = irq_save();
+    uint64_t flags = sched_lock();
 
     proc->sibling = proc->parent->children;
     proc->parent->children = proc;
 
-    irq_restore(flags);
+    sched_unlock(flags);
+
+    if (pid_out)
+        *pid_out = proc->pid;
 
     if (!thread_create(user_entry, NULL, name, proc)) {
-        flags = irq_save();
+        flags = sched_lock();
 
         child_unlink(proc);
-        irq_restore(flags);
+        sched_unlock(flags);
 
         goto fail_aspace;
     }
@@ -718,10 +764,10 @@ void proc_kill(struct process *proc, int status) {
     if (proc->pid == init_pid)
         panic("init exited");
 
-    uint64_t flags = irq_save();
+    uint64_t flags = sched_lock();
 
     if (proc->state != PROC_ALIVE) {
-        irq_restore(flags);
+        sched_unlock(flags);
 
         return;
     }
@@ -729,16 +775,15 @@ void proc_kill(struct process *proc, int status) {
     proc->state = PROC_DYING;
     proc->exit_status = status;
 
-    if (proc == graphics_owner) {
-        graphics_owner = NULL;
+    bool release_graphics = proc == graphics_owner;
 
-        fbcon_set_graphics(false);
-    }
+    if (release_graphics)
+        graphics_owner = NULL;
 
     bool killing_self = false;
 
     for (struct thread *t = proc->threads; t; t = t->proc_next) {
-        if (t == curr_thread) {
+        if (t == current_thread()) {
             killing_self = true;
 
             continue;
@@ -767,7 +812,10 @@ void proc_kill(struct process *proc, int status) {
         dead_list = t;
     }
 
-    irq_restore(flags);
+    sched_unlock(flags);
+
+    if (release_graphics)
+        fbcon_set_graphics(false);
 
     for (int i = 0; i < MAX_FDS; i++) {
         spin_lock(&proc->fds_lock);
@@ -787,7 +835,7 @@ void proc_kill(struct process *proc, int status) {
 }
 
 int64_t proc_wait(int64_t pid, int *ustatus, int options) {
-    struct process *me = curr_thread->owner;
+    struct process *me = current_thread()->owner;
 
     if (pid == 0 || pid < -1)
         return -EINVAL;
@@ -796,7 +844,7 @@ int64_t proc_wait(int64_t pid, int *ustatus, int options) {
         return -EFAULT;
     
     for (;;) {
-        uint64_t flags = irq_save();
+        uint64_t flags = sched_lock();
         struct process *zombie = NULL;
         bool have_children = false;
 
@@ -815,12 +863,12 @@ int64_t proc_wait(int64_t pid, int *ustatus, int options) {
 
         if (zombie) {
             child_unlink(zombie);
-            irq_restore(flags);
+            sched_unlock(flags);
 
             int64_t cpid = zombie->pid;
 
-            if (ustatus)
-                copy_to_user(ustatus, &zombie->exit_status, sizeof(int));
+            if (ustatus && copy_to_user(ustatus, &zombie->exit_status, sizeof(int)) != 0)
+                cpid = -EFAULT;
             
             kfree(zombie);
 
@@ -828,22 +876,22 @@ int64_t proc_wait(int64_t pid, int *ustatus, int options) {
         }
 
         if (!have_children) {
-            irq_restore(flags);
+            sched_unlock(flags);
 
             return -ECHILD;
         }
 
         if (options & WNOHANG) {
-            irq_restore(flags);
+            sched_unlock(flags);
 
             return 0;
         }
 
-        curr_thread->waiting_child = true;
-        curr_thread->wake_tick = UINT64_MAX;
+        current_thread()->waiting_child = true;
+        current_thread()->wake_tick = UINT64_MAX;
 
-        sleepq_push(curr_thread);
+        sleepq_push(current_thread());
         schedule();
-        irq_restore(flags);
+        sched_unlock(flags);
     }
 }

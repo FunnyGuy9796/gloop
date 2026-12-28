@@ -3,6 +3,7 @@
 .globl enter_user
 
 .extern thread_exit
+.extern sched_unlock_new
 
 .text
 
@@ -27,6 +28,8 @@ switch_context:
     ret
 
 thread_trampoline:
+    call sched_unlock_new
+
     sti
 
     movq %r13, %rdi
@@ -60,4 +63,6 @@ enter_user:
     xorl %r14d, %r14d
     xorl %r15d, %r15d
 
+    swapgs
+    
     iretq
